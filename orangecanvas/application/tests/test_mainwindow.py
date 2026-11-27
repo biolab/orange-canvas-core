@@ -8,6 +8,7 @@ from AnyQt.QtGui import QWhatsThisClickedEvent
 from AnyQt.QtWidgets import (
     QToolButton, QDialog, QMessageBox, QApplication, QFileDialog
 )
+from AnyQt.QtCore import QSettings
 
 from .. import addons
 from ..outputview import TextStream
@@ -37,6 +38,7 @@ class TestMainWindowBase(QAppTestCase):
         self.w = MainWindow()
         self.registry = registry_tests.small_testing_registry()
         self.w.set_widget_registry(self.registry)
+        self.clear_trusted_hashes()
 
     def tearDown(self):
         self.w.clear_swp()
@@ -44,10 +46,19 @@ class TestMainWindowBase(QAppTestCase):
         for w in MainWindow._instances:
             w.deleteLater()
         MainWindow._instances.clear()
+        self.clear_trusted_hashes()
         del self.w
         del self.registry
         self.qWait(1)
         super().tearDown()
+
+    @staticmethod
+    def clear_trusted_hashes():
+        """Delete the trusted workflow hashes key from QSettings."""
+        settings = QSettings()
+        settings.beginGroup("mainwindow")
+        settings.remove("trusted-workflow-hashes")
+        settings.endGroup()
 
 
 class TestMainWindow(TestMainWindowBase):

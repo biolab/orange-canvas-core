@@ -92,6 +92,7 @@ from .. import config
 from . import examples
 from ..resources import load_styled_svg_icon
 from ..canvas import scene
+from .utils.trustedworkflows import TrustedWorkflowsManager
 
 log = logging.getLogger(__name__)
 
@@ -169,6 +170,7 @@ class CanvasMainWindow(QMainWindow):
         recent = [item for item in recent if os.path.exists(item.path)]
 
         self.recent_schemes = recent
+        self._trusted_workflows = TrustedWorkflowsManager(parent=self, tr=self.tr)
 
         self.num_recent_schemes = 15
 
@@ -1327,6 +1329,12 @@ class CanvasMainWindow(QMainWindow):
             return new_scheme, errors
 
         pos = -1
+        # Compute a SHA256 hash of the workflow file to check against our
+        # persistent list of trusted workflows (saved via `save_scheme_to` or
+        # previously approved via the security dialog). If the hash matches,
+        # the user has already reviewed and accepted this workflow's contents,
+        # so we can skip the security warning and load it directly.
+        is_trusted = self._trusted_workflows.is_workflow_file_trusted(fileobj)
         try:
             pos = fileobj.tell()
             # Safe deserialization with pickle warning as error
@@ -1336,17 +1344,25 @@ class CanvasMainWindow(QMainWindow):
             )
         except (readwrite.UnsupportedPickleFormatError,
                 readwrite.PickleDataWarning):
-            # Raise a security warning message box
-            mbox = self._security_warning_dialog()
-            res = mbox.exec()
-            if res == QMessageBox.Abort:
-                return None
-            elif res == QMessageBox.Yes:  # load with unsafe data
+            # Check if this workflow was previously trusted - either because
+            # the user saved it themselves (auto-trusted) or approved it once
+            # via the security dialog. In either case, skip re-prompting.
+            if is_trusted:
+                # Skip security dialog for trusted workflows
                 data_deserializer = readwrite.unsafe_deserializer
-            elif res == QMessageBox.No:  # load but discard unsafe data
-                data_deserializer = readwrite.default_deserializer_with_pickle_fallback
             else:
-                assert False
+                # Raise a security warning message box
+                mbox = self._trusted_workflows.security_warning_dialog()
+                res = mbox.exec()
+                if res == QMessageBox.Abort:
+                    return None
+                elif res == QMessageBox.Yes:  # load with unsafe data
+                    data_deserializer = readwrite.unsafe_deserializer
+                    self._trusted_workflows.add_trusted_workflow_file(fileobj)
+                elif res == QMessageBox.No:  # load but discard unsafe data
+                    data_deserializer = readwrite.default_deserializer_with_pickle_fallback
+                else:
+                    assert False
             fileobj.seek(pos, os.SEEK_SET)
             new_scheme, errors = make_scheme(
                 fileobj, warning_handler=None, data_deserializer=data_deserializer
@@ -1396,41 +1412,6 @@ class CanvasMainWindow(QMainWindow):
             )
         new_scheme.setParent(self)
         return new_scheme
-
-    def _security_warning_dialog(self) -> QMessageBox:
-        """Return a security warning dialog for unsafe workflow files."""
-        mbox = QMessageBox(
-            icon=QMessageBox.Warning,
-            windowTitle=self.tr("Security Warning"),
-            text=self.tr(
-                "This file can contain executable code and can run "
-                "arbitrary commands on this computer.<br/>"
-                "Would you like to load the unsafe content anyway?"
-            ),
-            informativeText=self.tr(
-                "Only select <b>Load Unsafe</b> if you trust the source "
-                "of the file."
-            ),
-            textFormat=Qt.RichText,
-            standardButtons=QMessageBox.Yes | QMessageBox.No | QMessageBox.Abort,
-        )
-        mbox.setDefaultButton(QMessageBox.Abort)
-
-        abort = mbox.button(QMessageBox.Abort)
-        abort.setText(self.tr("Don't Open"))
-        yes = mbox.button(QMessageBox.Yes)
-        yes.setText(self.tr("Load Unsafe"))
-        yes.setToolTip(self.tr(
-            "Load the complete file. Only select this if you trust "
-            "the origin of the file."
-        ))
-        no = mbox.button(QMessageBox.No)
-        no.setText(self.tr("Discard Unsafe Content"))
-        no.setToolTip(self.tr(
-            "Load the file only partially, stripping out all the "
-            "unsafe content."
-        ))
-        return mbox
 
     def check_requires(self, fileobj: IO) -> bool:
         requires = scheme_requires(fileobj, self.widget_registry)
@@ -1705,7 +1686,7 @@ class CanvasMainWindow(QMainWindow):
             )
         except (readwrite.UnserializableTypeError,
                 readwrite.UnserializableValueError):
-            mbox = self._save_unsafe_contents_dialog()
+            mbox = self._trusted_workflows.save_unsafe_contents_dialog()
             res = mbox.exec()
             if res == QMessageBox.Abort:
                 return False
@@ -1722,6 +1703,10 @@ class CanvasMainWindow(QMainWindow):
             with open(filename, "wb") as f:
                 f.write(buffer.getvalue())
             self.clear_swp()
+
+            # Add this workflow's hash to the trusted list
+            buffer.seek(0)
+            self._trusted_workflows.add_trusted_hash(self._trusted_workflows.workflow_file_hash(buffer))
 
             # Warn about lost data when using partial_serializer
             if lost_nodes:
@@ -1781,37 +1766,6 @@ class CanvasMainWindow(QMainWindow):
                 parent=self
             )
         return False
-
-    def _save_unsafe_contents_dialog(self) -> QMessageBox:
-        """Return dialog for unserializable workflow contents."""
-        mb = QMessageBox(
-            self, windowTitle=self.tr("Unserializable Contents"),
-            icon=QMessageBox.Warning,
-            text=self.tr(
-                "The workflow contains parameters that cannot be "
-                "serialized in a safe format.<br/>"
-                "Would you like to save a partial workflow anyway?"),
-            informativeText=self.tr(
-                "Workflow structure will be saved but some node "
-                "parameters will be lost."
-            ),
-            standardButtons=QMessageBox.Discard | QMessageBox.Save |
-                            QMessageBox.Abort
-        )
-        mb.setEscapeButton(QMessageBox.Abort)
-        mb.setDefaultButton(QMessageBox.Save)
-        b = mb.button(QMessageBox.Save)
-        b.setText(self.tr("Save Anyway"))
-        b.setToolTip(self.tr(
-            "Save the complete workflow using unrestricted pickle. "
-            "Loading such a workflow will require explicit user "
-            "confirmation because it may execute arbitrary code."))
-        b = mb.button(QMessageBox.Discard)
-        b.setText(self.tr("Discard Unserializable Data"))
-        b.setToolTip(self.tr("The saved workflow will not be complete. "
-                             "Some parameters will not be restored"))
-        mb.setAttribute(Qt.WA_DeleteOnClose)
-        return mb
 
     def save_swp(self):
         """
