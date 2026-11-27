@@ -21,6 +21,7 @@ from ...gui.test import QAppTestCase
 from ..canvasmain import CanvasMainWindow
 from ..widgettoolbox import WidgetToolBox
 from ...registry import tests as registry_tests
+from ..utils.tests.test_trustedworkflows import TestTrustedWorkflowsManager
 
 
 class MainWindow(CanvasMainWindow):
@@ -38,6 +39,7 @@ class TestMainWindowBase(QAppTestCase):
         self.w = MainWindow()
         self.registry = registry_tests.small_testing_registry()
         self.w.set_widget_registry(self.registry)
+        self.clear_trusted_hashes()
 
     def tearDown(self):
         self.w.clear_swp()
@@ -45,10 +47,16 @@ class TestMainWindowBase(QAppTestCase):
         for w in MainWindow._instances:
             w.deleteLater()
         MainWindow._instances.clear()
+        self.clear_trusted_hashes()
         del self.w
         del self.registry
         self.qWait(1)
         super().tearDown()
+
+    @staticmethod
+    def clear_trusted_hashes():
+        """Delete the trusted workflow hashes from QSettings."""
+        TestTrustedWorkflowsManager.clear_trusted_hashes()
 
 
 class TestMainWindow(TestMainWindowBase):
@@ -323,6 +331,146 @@ class TestMainWindowLoad(TestMainWindowBase):
         msg = loaded_node.state_message("-properties-restore-error-data")
         self.assertIsNotNone(msg)
         self.assertIn("settings", msg.contents.lower())
+
+    def write_unsafe_scheme(self, title="unsafe"):
+        """Write a scheme with unsafe pickle data to ``self.filename``."""
+        workflow = Scheme()
+        node = SchemeNode(self.registry.widget("one"), title=title)
+        node.properties = {"a": Obj()}
+        workflow.add_node(node)
+        with open(self.filename, "wb") as f:
+            workflow.save_to(f, pickle_fallback=True)
+
+    def test_load_unsafe_no_does_not_trust(self):
+        """Answering 'No' must not add the file to the trusted list."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with self.patch_messagebox_exec(QMessageBox.No):
+            w.load_scheme(self.filename)
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+
+        # The file is still untrusted, so the dialog appears again.
+        with self.patch_messagebox_exec(QMessageBox.No) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_load_unsafe_abort_does_not_trust(self):
+        """Answering 'Abort' must not add the file to the trusted list."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with self.patch_messagebox_exec(QMessageBox.Abort):
+            w.load_scheme(self.filename)
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+        # The workflow was not loaded at all.
+        self.assertEqual(len(w.current_document().scheme().nodes), 0)
+        self.assertTrue(w.is_transient())
+
+        # The file is still untrusted, so the dialog appears again.
+        with self.patch_messagebox_exec(QMessageBox.Abort) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_trusted_workflow_yes_persists_hash(self):
+        """Answering 'Yes' trusts the file; a reload skips the dialog."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with open(self.filename, "rb") as f:
+            file_hash = w._trusted_workflows.workflow_file_hash(f)
+
+        # First load: the user explicitly approves the unsafe contents.
+        with self.patch_messagebox_exec(QMessageBox.Yes):
+            w.load_scheme(self.filename)
+        self.assertIn(file_hash, w._trusted_workflows.trusted_hashes())
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIsInstance(props.get("a"), Obj)
+
+        # Second load: the hash is trusted, so no dialog is shown and
+        # the data is restored without further confirmation.
+        with self.patch_messagebox_exec(
+            return_value=QMessageBox.Abort
+        ) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIsInstance(props.get("a"), Obj)
+
+    def test_trusted_hash_invalidated_by_modification(self):
+        """Modifying a trusted file revokes the trust."""
+        w = self.w
+        self.write_unsafe_scheme(title="original")
+
+        with self.patch_messagebox_exec(QMessageBox.Yes):
+            w.load_scheme(self.filename)
+        self.assertTrue(w._trusted_workflows.trusted_hashes())
+
+        # Rewrite the file with different contents -> different hash.
+        self.write_unsafe_scheme(title="modified")
+
+        # The file is no longer trusted: the dialog is shown again.
+        with self.patch_messagebox_exec(QMessageBox.No) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_save_auto_trusts_saved_workflow(self):
+        """Saving a workflow with unsafe contents trusts it for reloading."""
+        w = self.w
+        doc = w.current_document()
+        doc.setPath(self.filename)
+        node = SchemeNode(self.registry.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(QMessageBox.Save):
+            w.save_scheme()
+
+        with open(self.filename, "rb") as f:
+            file_hash = w._trusted_workflows.workflow_file_hash(f)
+        self.assertIn(file_hash, w._trusted_workflows.trusted_hashes())
+
+        # Reloading the saved file requires no confirmation.
+        with self.patch_messagebox_exec(
+            return_value=QMessageBox.Abort
+        ) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIn("a", props)
+
+    def test_save_over_invalidates_previous_hash(self):
+        """Re-saving to the same file revokes trust in the old contents."""
+        w = self.w
+        doc = w.current_document()
+        doc.setPath(self.filename)
+        node = SchemeNode(self.registry.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(QMessageBox.Save):
+            w.save_scheme()
+        with open(self.filename, "rb") as f:
+            first_hash = w._trusted_workflows.workflow_file_hash(f)
+        self.assertIn(first_hash, w._trusted_workflows.trusted_hashes())
+
+        # Overwrite the same file with different contents.
+        doc.addNode(SchemeNode(self.registry.widget("zero")))
+        with self.patch_messagebox_exec(QMessageBox.Save):
+            w.save_scheme()
+        with open(self.filename, "rb") as f:
+            second_hash = w._trusted_workflows.workflow_file_hash(f)
+
+        # The hash of the overwritten contents is no longer trusted,
+        # only the new one is.
+        self.assertNotIn(first_hash, w._trusted_workflows.trusted_hashes())
+        self.assertIn(second_hash, w._trusted_workflows.trusted_hashes())
+
+        # Reloading the re-saved file requires no confirmation.
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Abort) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
 
     def test_save_swp(self):
         w = self.w
