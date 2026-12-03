@@ -601,22 +601,12 @@ application/canvasmain.py:
             "Could not open: '{}'": Ne morem odpreti: '{}'
             'Error was: {}': Napaka: {}
         def `new_scheme_from_contents_and_path`:
-            def `load`:
+            def `make_scheme`:
                 basedir: false
-            Security Warning: Varnostno Opozorilo
-            'This file can contain executable code and can run ': 'Ta datoteka lahko vsebuje izvedljivo kodo in lahko izvaja '
-            arbitrary commands on this computer.<br/>: poljubne ukaze na tem računalniku.<br/>
-            Would you like to load the unsafe content anyway?: Ali želite vseeno naložiti nevarno vsebino?
-            'Only select <b>Load Unsafe</b> if you trust the source ': 'Izberite <b>Naloži nevarno</b> le, če zaupate '
-            of the file.: viru datoteke.
-            Don't Open: Ne odpri
-            Load Unsafe: Naloži nevarno
-            'Load the complete file. Only select this if you trust ': 'Naloži celotno datoteko. To možnost izberite '
-            the origin of the file.: le, če zaupate izvoru datoteke.
-            Discard Unsafe Content: Zavrzi nevarno vsebino
-            'Load the file only partially, striping out all the ': 'Datoteko naložite le delno in odstranite '
-            unsafe content.: vso nevarno vsebino.
-            Did not restore settings: Nastavitve niso bile obnovljene
+            "Disallowed type '{e.name}' prevented ": "Nedovoljena vrsta '{e.name}' je preprečila "
+            settings restoration: obnovitev nastavitev
+            'Pickle data format not supported in ': 'Oblika podatkov Pickle ni podprta v omejenem načinu '
+            restricted mode; settings not restored: nastavitve niso bile obnovljene
             -properties-restore-error-data: false
             Could not load an Orange Workflow file.: Ne morem naložiti datoteke z delotokom.
             Error: Napaka
@@ -667,32 +657,29 @@ application/canvasmain.py:
         def `save_scheme_to`:
             untitled: nepoimenovan
             basedir: false
-            Unsafe Contents: Nevarna vsebina
-            'The workflow contains parameters that cannot be ': 'Delovni tok vsebuje parametre, ki jih ni mogoče '
-            safely deserialized.<br/>: varno deserializirati.<br/>
-            Would you like to save a partial workflow anyway.: Ali želite delni delovni tok vseeno shraniti?
-            'Workflow structure will be saved but some node ': 'Struktura poteka dela bo shranjena, vendar bodo nekateri '
-            parameters will be lost.: parametri vozlišč izgubljeni.
-            Save Anyway: Vseeno shrani
-            'Loading such a workflow will require explicit user ': 'Nalaganje takega poteka dela bo zahtevalo izrecno '
-            confirmation.: potrditev uporabnika.
-            Discard Unsafe Content: Zavrzi nevarno vsebino
-            'The saved workflow will not be complete. ': Shranjeni potek dela ne bo dokončan.
-            Some parameters will not be restored: Nekateri parametri ne bodo obnovljeni.
-            Error saving %r to %r: false
-            'An error occurred while trying to save workflow ': Napaka pri shranjevanju delotoka
-            '"%s" to "%s"': '"%s" v "%s"'
-            Error saving %s: Napaka pri shranjevanju %s
             wb: false
-            %s saving '%s': false
+            \n: false
+            '  - {n}': false
+            \n  ... and {len(lost_nodes) - 10} more: \n  ... in še {len(lost_nodes) - 10}
+            Some workflow data was not saved.: Nekateri podatki o poteku dela niso bili shranjeni
+            Data Loss Warning: Opozorilo o izgubi podatkov
+            'The following nodes lost their parameters because ': 'Naslednja vozlišča so izgubila svoje parametre, ker '
+            they contain unserializable data:: vsebujejo podatke, ki jih ni mogoče serializirati:
+            FileNotFoundError saving '%s': false
             'Workflow "%s" could not be saved. The path does ': 'Delotoka "%s" ni mogoče shraniti. '
             not exist: Pot ne obstaja.
             Choose another location.: Izberite drugo mapo.
+            PermissionError saving '%s': false
             'Workflow "%s" could not be saved. You do not ': 'Delotoka ni mogoče shraniti, ker nimate pravice '
             have write permissions.: pisati v izbrano mapo.
             'Change the file system permissions or choose ': 'Spremenite nastavitve mape ali pa izberite '
             another location.: drugo mapo.
+            OSError saving '%s': false
             Workflow "%s" could not be saved.: Delotoka "%s" ni mogoče shraniti.
+            Error saving %r to %r: false
+            'An error occurred while trying to save workflow ': Napaka pri shranjevanju delotoka
+            '"%s" to "%s"': '"%s" v "%s"'
+            Error saving %s: Napaka pri shranjevanju %s
         def `save_swp_to`:
             wb: false
             Could not write swp file %r.: false
@@ -1369,6 +1356,95 @@ application/utils/addons.py:
     def `run_process`:
         subprocess.Popen: false
         file: false
+application/utils/pickle.py:
+    class `Pickler`:
+        def `persistent_id`:
+            scheme: false
+            SchemeNode_: false
+            SchemeLink_: false
+            BaseSchemeAnnotation_: false
+    class `Unpickler`:
+        def `persistent_load`:
+            scheme: false
+            SchemeNode_: false
+            _: false
+            SchemeLink_: false
+            BaseSchemeAnnotation_: false
+            Unsupported persistent object: false
+    class `RestrictedApplicationUnpickler`:
+        orangecanvas.document.commands:AddNodeCommand: false
+        orangecanvas.document.commands:RemoveNodeCommand: false
+        orangecanvas.document.commands:AddLinkCommand: false
+        orangecanvas.document.commands:RemoveLinkCommand: false
+        orangecanvas.document.commands:AddAnnotationCommand: false
+        orangecanvas.document.commands:RemoveAnnotationCommand: false
+        orangecanvas.document.commands:MoveNodeCommand: false
+        orangecanvas.document.commands:LinkMoveCommand: false
+        orangecanvas.document.commands:SetTitleCommand: false
+        orangecanvas.document.commands:TextChangeCommand: false
+        orangecanvas.document.commands:SetAttrCommand: false
+        orangecanvas.document.commands:SetWindowGroupPresets: false
+        orangecanvas.document.commands:SimpleUndoCommand: false
+        orangecanvas.document.commands:UndoCommand: false
+        orangecanvas.scheme.node:SchemeNode: false
+        orangecanvas.scheme.link:SchemeLink: false
+        orangecanvas.scheme.annotations:SchemeArrowAnnotation: false
+        orangecanvas.scheme.annotations:SchemeTextAnnotation: false
+        orangecanvas.registry.description:WidgetDescription: false
+        orangecanvas.registry.description:OutputSignal: false
+        orangecanvas.registry.description:InputSignal: false
+        def `persistent_load`:
+            scheme: false
+            SchemeNode_: false
+            _: false
+            SchemeLink_: false
+            BaseSchemeAnnotation_: false
+            Unsupported persistent object: false
+    def `scratch_swp_base_name`:
+        scratch.swp.p: false
+        scratch-crashes: false
+    def `swp_name`:
+        .: false
+        .swp.p: false
+        startup/load-crashed-workflows: false
+    def `glob_scratch_swps`:
+        .*: false
+application/utils/trustedworkflows.py:
+    class `TrustedWorkflowsManager`:
+        def `_settings`:
+            mainwindow: false
+        def `trusted_hashes`:
+            trusted-workflow-hashes: false
+        def `add_trusted_hash`:
+            trusted-workflow-hashes: false
+        def `security_warning_dialog`:
+            Security Warning: Varnostno Opozorilo
+            'This file can contain executable code and can run ': 'Ta datoteka lahko vsebuje izvedljivo kodo in lahko izvaja '
+            arbitrary commands on this computer.<br/>: poljubne ukaze na tem računalniku.<br/>
+            Would you like to load the unsafe content anyway?: Ali želite vseeno naložiti nevarno vsebino?
+            'Only select <b>Load Unsafe</b> if you trust the source ': 'Izberite <b>Naloži nevarno</b> le, če zaupate '
+            of the file.: viru datoteke.
+            Don't Open: Ne odpri
+            Load Unsafe: Naloži nevarno
+            'Load the complete file. Only select this if you trust ': 'Naloži celotno datoteko. To možnost izberite '
+            the origin of the file.: le, če zaupate izvoru datoteke.
+            Discard Unsafe Content: Zavrzi nevarno vsebino
+            'Load the file only partially, stripping out all the ': 'Datoteko naložite le delno in odstranite '
+            unsafe content.: vso nevarno vsebino.
+        def `save_unsafe_contents_dialog`:
+            Unserializable Contents: Neserializirana vsebina
+            'The workflow contains parameters that cannot be ': 'Delovni tok vsebuje parametre, ki jih ni mogoče '
+            serialized in a safe format.<br/>: varno deserializirati.<br/>
+            Would you like to save a partial workflow anyway?: Ali želite vseeno shraniti delni potek dela?
+            'Workflow structure will be saved but some node ': 'Struktura poteka dela bo shranjena, vendar bodo nekateri '
+            parameters will be lost.: parametri vozlišč izgubljeni.
+            Save Anyway: Vseeno shrani
+            'Save the complete workflow using unrestricted pickle. ': 'Shranite celoten potek dela. '
+            'Loading such a workflow will require explicit user ': 'Nalaganje takega poteka dela bo zahtevalo izrecno potrditev '
+            confirmation because it may execute arbitrary code.: uporabnika, ker lahko izvede poljubno kodo.
+            Discard Unserializable Data: Zavrzi neserializirane podatke
+            'The saved workflow will not be complete. ': Shranjeni potek dela ne bo dokončan.
+            Some parameters will not be restored: Nekateri parametri ne bodo obnovljeni.
 canvas/__init__.py:
     scene: false
     layout: false
@@ -3201,6 +3277,9 @@ scheme/readwrite.py:
     default: false
     state: false
     groups: false
+    literal: false
+    json: false
+    pickle: false
     def `parse_ows_etree_v_2_0`:
         version: false
         node_properties/properties: false
@@ -3264,15 +3343,18 @@ scheme/readwrite.py:
         literal: false
         ascii: false
         pickle: false
+    def `unsafe_serializer`:
+        literal: false
     def `default_deserializer_with_pickle_fallback`:
         pickle: false
         ascii: false
     def `scheme_load`:
-        'The file contains pickle data. The settings ': false
-        for '{}' were not restored.: false
-        Could not load properties for %r: false
+        Scheme: false
+        "The file contains unsafe pickle data: '{err.name}'. ": false
+        The settings for '{node_d.title}' were not restored.: false
+        'The file contains unsafe pickle data. ': false
+        Could not load properties for {node.title}: false
         __ows_data_deserialization_error: false
-        Could not load properties for %r.: false
         text: false
         arrow: false
         'Ignoring unknown annotation type: %r': false
@@ -3334,8 +3416,8 @@ scheme/readwrite.py:
         default: false
         window_state: false
         ascii: false
-        window_group: false
     def `scheme_to_etree`:
+        Scheme: false
         literal: false
         "'scheme_to_etree' is deprecated, use 'scheme_to_etree_2_0'": false
     def `scheme_to_ows_stream`:
@@ -3677,29 +3759,53 @@ utils/overlay.py:
         def `_nextNotification`:
             Received next notification signal while no notification is enqueued: false
 utils/pickle.py:
-    class `Pickler`:
-        def `persistent_id`:
-            scheme: false
-            SchemeNode_: false
-            SchemeLink_: false
-            BaseSchemeAnnotation_: false
-    class `Unpickler`:
-        def `persistent_load`:
-            scheme: false
-            SchemeNode_: false
-            _: false
-            SchemeLink_: false
-            BaseSchemeAnnotation_: false
-            Unsupported persistent object: false
-    def `scratch_swp_base_name`:
-        scratch.swp.p: false
-        scratch-crashes: false
-    def `swp_name`:
-        .: false
-        .swp.p: false
-        startup/load-crashed-workflows: false
-    def `glob_scratch_swps`:
-        .*: false
+    class `UnsafeUnpicklingError`:
+        def `__init__`:
+            "'{name}' not allowed for unpickling": false
+    class `RestrictedUnpickler`:
+        builtins:float: false
+        builtins:bool: false
+        builtins:bytearray: false
+        builtins:bytes: false
+        builtins:set: false
+        builtins:tuple: false
+        builtins:dict: false
+        builtins:list: false
+        builtins:str: false
+        builtins:int: false
+        builtins:frozenset: false
+        builtins:complex: false
+        builtins:range: false
+        decimal:Decimal: false
+        fractions:Fraction: false
+        datetime:date: false
+        datetime:datetime: false
+        datetime:timedelta: false
+        collections:deque: false
+        collections:defaultdict: false
+        collections:OrderedDict: false
+        types:SimpleNamespace: false
+        abc:ABCMeta: false
+        def `find_class`:
+            {module}:{qualname}: false
+            .: false
+        def `register_pickle_safe`:
+            __module__: false
+            __qualname__: false
+            __name__: false
+            {module_name}:{name}: false
+    def `qualname`:
+        __module__: false
+        __qualname__: false
+        __name__: false
+        {module_name}:{name}: false
+    class `RestrictedPickler`:
+        class `DispatchTable`:
+            def `__missing__`:
+                Callable[[], None]: false
+                {key.__module__}:{key.__qualname__}: false
+                def `reduce_raise_error`:
+                    "'{key}' is not registered for pickling.": false
 utils/pkgmeta.py:
     Distribution: false
     EntryPoint: false

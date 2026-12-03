@@ -10,6 +10,7 @@ import io
 import traceback
 from concurrent import futures
 from contextlib import contextmanager
+from itertools import chain
 
 from xml.sax.saxutils import escape
 from functools import partial, reduce
@@ -77,8 +78,10 @@ from ..registry import WidgetRegistry, WidgetDescription, CategoryDescription
 from ..registry.qt import QtWidgetRegistry
 from ..utils.settings import QSettings_readArray, QSettings_writeArray
 from ..utils.qinvoke import qinvoke
-from ..utils.pickle import Pickler, Unpickler, glob_scratch_swps, swp_name, \
+from .utils.pickle import (
+    Pickler, RestrictedApplicationUnpickler, glob_scratch_swps, swp_name,
     canvas_scratch_name_memo, register_loaded_swp
+)
 from ..utils import unique, group_by_all, set_flag, findf
 from ..utils.asyncutils import get_event_loop
 from ..utils.qobjref import qobjref
@@ -89,6 +92,7 @@ from .. import config
 from . import examples
 from ..resources import load_styled_svg_icon
 from ..canvas import scene
+from .utils.trustedworkflows import TrustedWorkflowsManager
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +170,7 @@ class CanvasMainWindow(QMainWindow):
         recent = [item for item in recent if os.path.exists(item.path)]
 
         self.recent_schemes = recent
+        self._trusted_workflows = TrustedWorkflowsManager(parent=self, tr=self.tr)
 
         self.num_recent_schemes = 15
 
@@ -1301,16 +1306,21 @@ class CanvasMainWindow(QMainWindow):
         -------
         workflow: Optional[Scheme]
         """
-        def warn(warning):
+        def raise_pickle_data_error(warning: Warning) -> None:
+            """Warning handler that raises on pickle data."""
             if isinstance(warning, readwrite.PickleDataWarning):
                 raise warning
 
-        def load(fileobj, warning_handler=None,
-                 data_deserializer=readwrite.default_deserializer):
+        def make_scheme(
+                fileobj: IO,
+                warning_handler: Optional[Callable[[Warning], None]],
+                data_deserializer: Optional[Callable[..., Any]],
+        ) -> Tuple[Scheme, List[Exception]]:
+            """Helper to create a Scheme from the file object."""
             new_scheme = config.workflow_constructor()
             new_scheme.set_runtime_env(
                 "basedir", os.path.abspath(os.path.dirname(path)))
-            errors = []  # type: List[Exception]
+            errors: List[Exception] = []
             new_scheme.load_from(
                 fileobj, registry=self.widget_registry,
                 error_handler=errors.append, warning_handler=warning_handler,
@@ -1319,64 +1329,62 @@ class CanvasMainWindow(QMainWindow):
             return new_scheme, errors
 
         pos = -1
+        # Compute a SHA256 hash of the workflow file to check against our
+        # persistent list of trusted workflows (saved via `save_scheme_to` or
+        # previously approved via the security dialog). If the hash matches,
+        # the user has already reviewed and accepted this workflow's contents,
+        # so we can skip the security warning and load it directly.
+        is_trusted = self._trusted_workflows.is_workflow_file_trusted(fileobj)
         try:
             pos = fileobj.tell()
-            new_scheme, errors = load(
-                fileobj, warning_handler=warn,
-                data_deserializer=readwrite.default_deserializer
+            # Safe deserialization with pickle warning as error
+            new_scheme, errors = make_scheme(
+                fileobj, warning_handler=raise_pickle_data_error,
+                data_deserializer=readwrite.default_deserializer_with_pickle_fallback,
             )
         except (readwrite.UnsupportedPickleFormatError,
                 readwrite.PickleDataWarning):
-            mbox = QMessageBox(
-                icon=QMessageBox.Warning,
-                windowTitle=self.tr("Security Warning"),
-                text=self.tr(
-                    "This file can contain executable code and can run "
-                    "arbitrary commands on this computer.<br/>"
-                    "Would you like to load the unsafe content anyway?"
-                ),
-                informativeText=self.tr(
-                    "Only select <b>Load Unsafe</b> if you trust the source "
-                    "of the file."
-                ),
-                textFormat=Qt.RichText,
-                standardButtons=QMessageBox.Yes | QMessageBox.No | QMessageBox.Abort
-            )
-            mbox.setDefaultButton(QMessageBox.Abort)
-            abort = mbox.button(QMessageBox.Abort)
-            abort.setText(self.tr("Don't Open"))
-            yes = mbox.button(QMessageBox.Yes)
-            yes.setText(self.tr("Load Unsafe"))
-            yes.setToolTip(self.tr(
-                "Load the complete file. Only select this if you trust "
-                "the origin of the file."
-            ))
-            no = mbox.button(QMessageBox.No)
-            no.setText(self.tr("Discard Unsafe Content"))
-            no.setToolTip(self.tr(
-                "Load the file only partially, striping out all the "
-                "unsafe content."
-            ))
-            res = mbox.exec()
-            if res == QMessageBox.Abort:
-                return None
-            elif res == QMessageBox.Yes:  # load with unsafe data
-                data_deserializer = readwrite.default_deserializer_with_pickle_fallback
-            elif res == QMessageBox.No:  # load but discard unsafe data
-                data_deserializer = readwrite.default_deserializer
+            # Check if this workflow was previously trusted - either because
+            # the user saved it themselves (auto-trusted) or approved it once
+            # via the security dialog. In either case, skip re-prompting.
+            if is_trusted:
+                # Skip security dialog for trusted workflows
+                data_deserializer = readwrite.unsafe_deserializer
             else:
-                assert False
+                # Raise a security warning message box
+                mbox = self._trusted_workflows.security_warning_dialog()
+                res = mbox.exec()
+                if res == QMessageBox.Abort:
+                    return None
+                elif res == QMessageBox.Yes:  # load with unsafe data
+                    data_deserializer = readwrite.unsafe_deserializer
+                    self._trusted_workflows.add_trusted_workflow_file(fileobj)
+                elif res == QMessageBox.No:  # load but discard unsafe data
+                    data_deserializer = readwrite.default_deserializer_with_pickle_fallback
+                else:
+                    assert False
             fileobj.seek(pos, os.SEEK_SET)
-            new_scheme, errors = load(
-                fileobj, warning_handler=None,
-                data_deserializer=data_deserializer
+            new_scheme, errors = make_scheme(
+                fileobj, warning_handler=None, data_deserializer=data_deserializer
             )
+            # Add a message to every node where settings were not restored
             for e in list(errors):
-                if isinstance(e, readwrite.UnsupportedPickleFormatError):
+                if isinstance(e, (readwrite.UnsupportedPickleFormatError,
+                                  readwrite.UnsafeUnpicklingError)):
                     if e.node is not None and e.node in new_scheme.nodes:
+                        if isinstance(e, readwrite.UnsafeUnpicklingError):
+                            reason = (
+                                f"Disallowed type '{e.name}' prevented "
+                                "settings restoration"
+                            )
+                        else:
+                            reason = (
+                                "Pickle data format not supported in "
+                                "restricted mode; settings not restored"
+                            )
                         e.node.set_state_message(
                             UserMessage(
-                                "Did not restore settings", UserMessage.Warning,
+                                reason, UserMessage.Warning,
                                 message_id="-properties-restore-error-data",
                         ))
                     errors.remove(e)
@@ -1643,13 +1651,26 @@ class CanvasMainWindow(QMainWindow):
 
         return QFileDialog.Rejected
 
-    def save_scheme_to(self, scheme, filename):
-        # type: (Scheme, str) -> bool
+    def save_scheme_to(self, scheme: Scheme, filename: str) -> bool:
         """
         Save a Scheme instance `scheme` to `filename`. On success return
         `True`, else show a message to the user explaining the error and
         return `False`.
         """
+        lost_nodes: list[str] = []  # Track nodes whose data was dropped
+
+        def partial_serializer(node: SchemeNode) -> tuple[Any, str] | None:
+            """Serializer that skips nodes whose properties cannot be serialized."""
+            try:
+                serializer = readwrite._resolve_default_serializer(
+                    readwrite.default_serializer_with_pickle_fallback,
+                    node.description
+                )
+                return serializer(node)
+            except Exception:  # pylint: disable=broad-except
+                lost_nodes.append(node.title or str(node))
+                return None
+
         dirname, basename = os.path.split(filename)
         title = scheme.title or "untitled"
 
@@ -1657,71 +1678,55 @@ class CanvasMainWindow(QMainWindow):
         # existing scheme file if `scheme.save_to` raises an error.
         buffer = io.BytesIO()
         scheme.set_runtime_env("basedir", os.path.abspath(dirname))
+        serializer: Callable[[SchemeNode], tuple[Any, str] | None]
         try:
-            try:
-                scheme.save_to(
-                    buffer, pretty=True, data_serializer=readwrite.default_serializer
-                )
-            except (readwrite.UnserializableTypeError,
-                    readwrite.UnserializableValueError):
-                mb = QMessageBox(
-                    self, windowTitle=self.tr("Unsafe Contents"),
-                    icon=QMessageBox.Warning,
-                    text=self.tr(
-                        "The workflow contains parameters that cannot be "
-                        "safely deserialized.<br/>"
-                        "Would you like to save a partial workflow anyway."),
-                    informativeText=self.tr(
-                        "Workflow structure will be saved but some node "
-                        "parameters will be lost."
-                    ),
-                    standardButtons=QMessageBox.Discard | QMessageBox.Save |
-                                    QMessageBox.Abort
-                )
-                mb.setEscapeButton(QMessageBox.Abort)
-                mb.setDefaultButton(QMessageBox.Save)
-                b = mb.button(QMessageBox.Save)
-                b.setText(self.tr("Save Anyway"))
-                b.setToolTip(self.tr(
-                    "Loading such a workflow will require explicit user "
-                    "confirmation."))
-                b = mb.button(QMessageBox.Discard)
-                b.setText(self.tr("Discard Unsafe Content"))
-                b.setToolTip(self.tr("The saved workflow will not be complete. "
-                                     "Some parameters will not be restored"))
-                res = mb.exec()
-                buffer.truncate(0)
-                if res == QMessageBox.Abort:
-                    return False
-                if res == QMessageBox.Discard:
-                    def serializer(node):
-                        try:
-                            return readwrite.default_serializer(node)
-                        except Exception:
-                            return None
-                else:
-                    serializer = readwrite.default_serializer_with_pickle_fallback
-                scheme.save_to(
-                    buffer, pretty=True, data_serializer=serializer
-                )
-        except Exception:
-            log.error("Error saving %r to %r", scheme, filename, exc_info=True)
-            message_critical(
-                self.tr('An error occurred while trying to save workflow '
-                        '"%s" to "%s"') % (title, basename),
-                title=self.tr("Error saving %s") % basename,
-                exc_info=True,
-                parent=self
+            scheme.save_to(
+                buffer, pretty=True,
+                data_serializer=readwrite.default_serializer_with_pickle_fallback
             )
-            return False
+        except (readwrite.UnserializableTypeError,
+                readwrite.UnserializableValueError):
+            mbox = self._trusted_workflows.save_unsafe_contents_dialog()
+            res = mbox.exec()
+            if res == QMessageBox.Abort:
+                return False
+            elif res == QMessageBox.Discard:
+                serializer = partial_serializer
+            else:
+                serializer = readwrite.unsafe_serializer
+            buffer.truncate(0)
+            scheme.save_to(
+                buffer, pretty=True, data_serializer=serializer
+            )
 
         try:
             with open(filename, "wb") as f:
                 f.write(buffer.getvalue())
             self.clear_swp()
+
+            # Add this workflow's hash to the trusted list
+            buffer.seek(0)
+            self._trusted_workflows.add_trusted_hash(self._trusted_workflows.workflow_file_hash(buffer))
+
+            # Warn about lost data when using partial_serializer
+            if lost_nodes:
+                node_list = "\n".join(f"  - {n}" for n in lost_nodes[:10])
+                if len(lost_nodes) > 10:
+                    node_list += f"\n  ... and {len(lost_nodes) - 10} more"
+                message_warning(
+                    self.tr('Some workflow data was not saved.'),
+                    title=self.tr("Data Loss Warning"),
+                    informative_text=self.tr(
+                        "The following nodes lost their parameters because "
+                        "they contain unserializable data:"
+                    ),
+                    details=node_list,
+                    parent=self,
+                )
+
             return True
-        except FileNotFoundError as ex:
-            log.error("%s saving '%s'", type(ex).__name__, filename,
+        except FileNotFoundError:
+            log.error("FileNotFoundError saving '%s'", filename,
                       exc_info=True)
             message_warning(
                 self.tr('Workflow "%s" could not be saved. The path does '
@@ -1730,8 +1735,8 @@ class CanvasMainWindow(QMainWindow):
                 informative_text=self.tr("Choose another location."),
                 parent=self
             )
-        except PermissionError as ex:
-            log.error("%s saving '%s'", type(ex).__name__, filename,
+        except PermissionError:
+            log.error("PermissionError saving '%s'", filename,
                       exc_info=True)
             message_warning(
                 self.tr('Workflow "%s" could not be saved. You do not '
@@ -1743,8 +1748,7 @@ class CanvasMainWindow(QMainWindow):
                 parent=self
             )
         except OSError as ex:
-            log.error("%s saving '%s'", type(ex).__name__, filename,
-                      exc_info=True)
+            log.error("OSError saving '%s'", filename, exc_info=True)
             message_warning(
                 self.tr('Workflow "%s" could not be saved.') % title,
                 title="",
@@ -1761,7 +1765,7 @@ class CanvasMainWindow(QMainWindow):
                 exc_info=True,
                 parent=self
             )
-        return False  # default behaviour
+        return False
 
     def save_swp(self):
         """
@@ -1909,15 +1913,24 @@ class CanvasMainWindow(QMainWindow):
 
     def load_swp_from(self, filename):
         """
-        Load a diff of node properties and UndoCommands from a file
+        Load a diff of node properties and UndoCommands from a file.
+
+        Uses restricted unpickling by default. If restricted loading fails
+        due to disallowed types, shows a security warning dialog and falls
+        back to unrestricted loading if the user consents.
         """
         document = self.current_document()
         undoStack = document.undoStack()
-
         try:
             with open(filename, "rb") as f:
-                loaded: Tuple[Dict[SchemeNode, dict], List[UndoCommand]]
-                loaded = Unpickler(f, document.scheme()).load()
+                loaded: tuple[dict[SchemeNode, dict], list[UndoCommand]]
+                allowed = list(chain.from_iterable(
+                    d.allowed_property_types for d in self.widget_registry.widgets()
+                ))
+                unpickler = RestrictedApplicationUnpickler(
+                    f, document.scheme(), allowed=allowed
+                )
+                loaded = unpickler.load()
         except Exception:
             log.error("Could not load swp file: %r", filename, exc_info=True)
             message_critical(

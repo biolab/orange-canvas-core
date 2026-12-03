@@ -2,34 +2,26 @@
 Scheme save/load routines.
 
 """
-import io
-import numbers
-import warnings
+import ast
 import base64
 import binascii
-import itertools
-import math
-import pickle
-from functools import partial
-
-from xml.etree.ElementTree import TreeBuilder, Element, ElementTree, parse
-
-from itertools import chain
-
+import io
 import json
-import pprint
-
-import ast
-from ast import literal_eval
-
 import logging
-
+import math
+import numbers
+import pickle
+import pprint
+import typing
+import warnings
+from ast import literal_eval
+from functools import partial
+from itertools import chain
 from typing import (
-    NamedTuple, Dict, Tuple, List, Union, Any, Optional, AnyStr, IO, Callable,
-    cast
+    Any, AnyStr, Callable, cast, Dict, IO, List, Literal, NamedTuple,
+    Optional, Tuple, TypeGuard, Union,
 )
-
-from typing_extensions import TypeGuard
+from xml.etree.ElementTree import Element, ElementTree, TreeBuilder, parse
 
 from . import SchemeNode, SchemeLink
 from .annotations import SchemeTextAnnotation, SchemeArrowAnnotation
@@ -38,6 +30,7 @@ from .errors import IncompatibleChannelTypeError
 from ..registry import global_registry, WidgetRegistry
 from ..registry import WidgetDescription, InputSignal, OutputSignal
 from ..utils import findf
+from ..utils.pickle import RestrictedPickler, RestrictedUnpickler, UnsafeUnpicklingError
 
 log = logging.getLogger(__name__)
 
@@ -216,6 +209,8 @@ _session_data = NamedTuple(
         ("groups", List[_window_group])
     ]
 )
+
+DataFormat = Literal["literal", "json", "pickle"]
 
 
 def parse_ows_etree_v_2_0(tree):
@@ -426,7 +421,29 @@ def resolve_replaced(scheme_desc: _scheme, registry: WidgetRegistry) -> _scheme:
     return scheme_desc._replace(nodes=nodes, links=links)
 
 
-def default_serializer(node: SchemeNode, data_format="literal") -> Optional[Tuple[AnyStr, str]]:
+def default_serializer(
+        node: SchemeNode, data_format: DataFormat = "literal"
+) -> tuple[AnyStr, str] | None:
+    """Serialize node properties using the specified data format.
+
+    Parameters
+    ----------
+    node : SchemeNode
+        The node whose properties to serialize.
+    data_format : DataFormat
+        The serialization format to use ('literal', 'json').
+
+    Returns
+    -------
+    tuple[AnyStr, str] | None
+        A tuple of (serialized_data, format) if properties exist,
+        None otherwise.
+
+    Raises
+    ------
+    UnserializableTypeError
+        If the properties contain types that cannot be serialized.
+    """
     if node.properties:
         return dumps(node.properties, format=data_format), data_format
     else:
@@ -434,56 +451,250 @@ def default_serializer(node: SchemeNode, data_format="literal") -> Optional[Tupl
 
 
 def default_serializer_with_pickle_fallback(
-        node: SchemeNode, data_format="literal"
-) -> Optional[Tuple[AnyStr, str]]:
+        node: SchemeNode,
+        data_format: DataFormat = "literal",
+        pickler_class: type[pickle.Pickler] | None = None,
+) -> tuple[AnyStr, str] | None:
+    """Serialize node properties with pickle fallback.
+
+    Attempts to serialize using the specified format first. If that fails
+    due to unsupported types, falls back to using pickle serialization
+    with :class:`RestrictedPickler`.
+
+    Parameters
+    ----------
+    node : SchemeNode
+        The node whose properties to serialize.
+    data_format : DataFormat
+        The preferred serialization format ('literal' or 'json').
+    pickler_class : Optional[Type[pickle.Pickler]]
+        The Pickler class to use for fallback serialization.
+        Defaults to :class:`RestrictedPickler`.
+
+    Returns
+    -------
+    tuple[AnyStr, str] | None
+        A tuple of (serialized_data, format) if properties exist,
+        None otherwise. The format will be 'pickle' if fallback was used.
+
+    Raises
+    ------
+    UnserializableTypeError
+        If neither the primary format nor pickle can serialize the properties.
+    UnserializableValueError
+        If the properties contain a recursive structure.
+    """
     try:
         return default_serializer(node, data_format=data_format)
     except (UnserializableTypeError, UnserializableValueError):
-        data = pickle.dumps(node.properties, protocol=PICKLE_PROTOCOL)
+        buff = io.BytesIO()
+        if pickler_class is None:
+            pickler_class = RestrictedPickler
+        pickler = pickler_class(buff, protocol=PICKLE_PROTOCOL)
+        try:
+            pickler.dump(node.properties)
+        except pickle.PicklingError:
+            raise UnserializableTypeError
+        data = buff.getvalue()
         data = base64.encodebytes(data).decode("ascii")
         return data, "pickle"
+
+
+def unsafe_serializer(
+        node: SchemeNode, data_format: DataFormat = "literal"
+) -> tuple[AnyStr, str] | None:
+    """
+    .. warning::
+        This serializer should only be used with trusted data sources,
+        as the resulting pickle data can execute arbitrary code during
+        deserialization.
+
+    Serialize node properties using pickle with unrestricted unpickling.
+    """
+    return default_serializer_with_pickle_fallback(
+        node, data_format, pickler_class=pickle.Pickler
+    )
 
 
 DataSerializerType = Callable[[SchemeNode], Optional[Tuple[AnyStr, str]]]
 
 
-def default_deserializer(payload, format_):
-    return loads(payload, format_)
+def default_deserializer(payload: str, format: str) -> Any:
+    """Deserialize a payload using the specified format.
+
+    Parameters
+    ----------
+    payload : str
+        The serialized data to deserialize.
+    format : str
+        The format of the payload ('literal' or 'json').
+
+    Returns
+    -------
+    Any
+        The deserialized object.
+
+    Raises
+    ------
+    UnsupportedFormatError
+        If the format is not supported.
+    """
+    return loads(payload, format)
 
 
 def default_deserializer_with_pickle_fallback(
-        payload, format_, *, unpickler_class=None
-):
-    if format_ == "pickle":
+        payload: str, format: str, *,
+        unpickler_class: type[pickle.Unpickler] | None = None
+) -> Any:
+    """Deserialize a payload with pickle support using restricted unpickling.
+
+    If the format is 'pickle', deserializes using :class:`RestrictedUnpickler`.
+    Otherwise, delegates to :func:`default_deserializer`.
+
+    Parameters
+    ----------
+    payload : str
+        The serialized data to deserialize.
+    format : str
+        The format of the payload ('literal', 'json', or 'pickle').
+    unpickler_class : type[pickle.Unpickler] | None
+        The Unpickler class to use for pickle data. Defaults to
+        :class:`RestrictedUnpickler`.
+
+    Returns
+    -------
+    Any
+        The deserialized object.
+
+    Raises
+    ------
+    UnsafeUnpicklingError
+        If the pickle data attempts to load an unsafe type.
+    UnsupportedFormatError
+        If the format is not supported.
+    """
+    if format == "pickle":
         if isinstance(payload, str):
             payload = payload.encode("ascii")
         if unpickler_class is None:
-            unpickler_class = pickle.Unpickler
+            unpickler_class = RestrictedUnpickler
         unpickler = unpickler_class(io.BytesIO(base64.decodebytes(payload)))
         return unpickler.load()
     else:
-        return default_deserializer(payload, format_)
+        return default_deserializer(payload, format)
 
+
+def unsafe_deserializer(payload: str, format: str) -> Any:
+    """
+    .. warning::
+        This deserializer should only be used with trusted data sources,
+        as pickle data can execute arbitrary code during deserialization.
+
+    Deserialize a payload using pickle with unrestricted unpickling.
+
+    Like :func:`default_deserializer_with_pickle_fallback` but uses
+    :class:`pickle.Unpickler` instead of :class:`RestrictedUnpickler`,
+    allowing all Python objects to be deserialized.
+
+    Parameters
+    ----------
+    payload : str
+        The serialized data to deserialize.
+    format : str
+        The format of the payload ('literal', 'json', or 'pickle').
+
+    Returns
+    -------
+    Any
+        The deserialized object.
+
+    Raises
+    ------
+    UnsupportedFormatError
+        If the format is not supported.
+    """
+    return default_deserializer_with_pickle_fallback(
+        payload, format, unpickler_class=pickle.Unpickler
+    )
 
 DataDeserializerType = Callable[[AnyStr, str], Any]
 
 
+def _resolve_default_deserializer(
+        data_deserializer: DataDeserializerType, desc: WidgetDescription
+) -> DataDeserializerType:
+    """Resolve the appropriate deserializer for a widget description.
+
+    If the provided deserializer is
+    :func:`default_deserializer_with_pickle_fallback`, wraps it with
+    a partial that restricts unpickling to types allowed by the widget
+    description's ``allowed_property_types``.
+
+    Parameters
+    ----------
+    data_deserializer : DataDeserializerType
+        The data deserializer function to potentially wrap.
+    desc : WidgetDescription
+        The widget description containing allowed parameter types.
+
+    Returns
+    -------
+    DataDeserializerType
+        The resolved deserializer function.
+    """
+    if data_deserializer is default_deserializer_with_pickle_fallback:
+        data_deserializer = partial(
+            data_deserializer,
+            unpickler_class=partial(
+                RestrictedUnpickler, allowed=desc.allowed_property_types
+            )
+        )
+    return data_deserializer
+
+
 def scheme_load(
-        scheme, stream, registry=None,
-        error_handler=None, warning_handler=None,
-        data_deserializer: DataDeserializerType = None
-):
+        scheme: 'Scheme',
+        stream: Union[AnyStr, IO[bytes], IO[str]],
+        registry: Optional[WidgetRegistry] = None,
+        error_handler: Optional[Callable[[Exception], None]] = None,
+        warning_handler: Optional[Callable[[Warning], None]] = None,
+        data_deserializer: Optional[DataDeserializerType] = None,
+) -> 'Scheme':
     """
     Populate a Scheme instance with workflow read from an ows data stream.
 
     Parameters
     ----------
-    scheme: Scheme
-    stream: typing.IO
-    registry: WidgetRegistry
-    error_handler:  Callable[[Exception], None]
-    warning_handler: Callable[[Warning], None]
-    data_deserializer: Callable[[AnyStr, str], Any]
+    scheme : Scheme
+        The Scheme instance to populate.
+    stream : typing.IO
+        A file-like object opened for reading the scheme data.
+    registry : WidgetRegistry, optional
+        The widget registry to use for resolving widget definitions.
+        Defaults to the global registry.
+    error_handler : Callable[[Exception], None], optional
+        Function called when an error occurs during deserialization.
+        By default, re-raises the exception.
+    warning_handler : Callable[[Warning], None], optional
+        Function called when a warning occurs during deserialization.
+        By default, uses :func:`warnings.warn`.
+    data_deserializer : Callable[[AnyStr, str], Any], optional
+        Function for deserializing node properties. If not provided,
+        defaults to :func:`default_deserializer`.
+
+        When using :func:`default_deserializer_with_pickle_fallback`,
+        the deserializer is automatically wrapped with
+        :func:`_resolve_default_deserializer` for each widget, which
+        restricts pickle unpickling to types allowed by the widget's
+        ``allowed_property_types`` attribute. This ensures that only
+        safe types specified by the widget definition can be deserialized
+        from pickle data.
+
+    Raises
+    ------
+    UnknownWidgetDefinition
+        Raised by the default error handler when a widget definition
+        cannot be found in the registry.
     """
     desc = parse_ows_stream(stream)  # type: _scheme
 
@@ -522,20 +733,26 @@ def scheme_load(
             data = node_d.data
 
             if data is not None:
+                deserializer = _resolve_default_deserializer(data_deserializer, w_desc)
                 try:
-                    properties = data_deserializer(data.data, data.format)
-                except UnsupportedFormatError as err:
+                    properties = deserializer(data.data, data.format)
+                except (UnsupportedFormatError, UnsafeUnpicklingError) as err:
                     err.node = node
                     err.args = err.args + (node,)
                     error_handler(err)
-                    if isinstance(err, UnsupportedPickleFormatError):
+                    if isinstance(err, UnsafeUnpicklingError):
                         warning = PickleDataWarning(
-                            "The file contains pickle data. The settings "
-                            "for '{}' were not restored.".format(node_d.title)
+                            f"The file contains unsafe pickle data: '{err.name}'. "
+                            f"The settings for '{node_d.title}' were not restored."
+                        )
+                    elif isinstance(err, UnsupportedPickleFormatError):
+                        warning = PickleDataWarning(
+                            f"The file contains unsafe pickle data. "
+                            f"The settings for '{node_d.title}' were not restored."
                         )
                     else:
                         warning = DeserializationWarning(
-                            "Could not load properties for %r".format(node.title),
+                            f"Could not load properties for {node.title}",
                         )
                     warning.node = node
                     warning_handler(warning)
@@ -543,7 +760,7 @@ def scheme_load(
                 except Exception as err:  # pylint: disable=broad-except
                     error_handler(err)
                     warning = DeserializationWarning(
-                        "Could not load properties for %r.", node.title
+                        f"Could not load properties for {node.title}"
                     )
                     warning.node = node
                     warning_handler(warning)
@@ -660,6 +877,39 @@ def default_warning_handler(err: Warning):
     warnings.warn(err, stacklevel=2)
 
 
+def _resolve_default_serializer(
+        data_serializer: DataSerializerType, desc: WidgetDescription
+) -> DataSerializerType:
+    """Resolve the appropriate serializer for a widget description.
+
+    If the provided serializer is
+    :func:`default_serializer_with_pickle_fallback`, wraps it with
+    a partial that restricts pickling to types allowed by the widget
+    description's ``allowed_property_types``.
+
+    Parameters
+    ----------
+    data_serializer : DataSerializerType
+        The data serializer function to potentially wrap.
+    desc : WidgetDescription
+        The widget description containing allowed parameter types.
+
+    Returns
+    -------
+    DataSerializerType
+        The resolved serializer function.
+    """
+    if data_serializer is default_serializer_with_pickle_fallback:
+        data_serializer = partial(
+            default_serializer_with_pickle_fallback,
+            pickler_class = partial(
+                RestrictedPickler,
+                allowed=desc.allowed_property_types
+            )
+        )
+    return data_serializer
+
+
 def scheme_to_interm(
         scheme: 'Scheme',
         data_serializer: Optional[DataSerializerType] = None,
@@ -688,8 +938,9 @@ def scheme_to_interm(
     # Nodes
     for node_id, node in enumerate(scheme.nodes):  # type: SchemeNode
         data_payload = None
+        serializer = _resolve_default_serializer(data_serializer, node.description)
         try:
-            data_payload_ = data_serializer(node)
+            data_payload_ = serializer(node)
         except Exception as err:
             error_handler(err)
         else:
@@ -885,7 +1136,11 @@ def interm_to_etree_2_0(scheme: _scheme) -> ElementTree:
     return tree
 
 
-def scheme_to_etree(scheme, data_format="literal", pickle_fallback=False):
+def scheme_to_etree(
+    scheme: 'Scheme',
+    data_format: DataFormat = "literal",
+    pickle_fallback: bool = False,
+) -> ElementTree:
     warnings.warn(
         "'scheme_to_etree' is deprecated, use 'scheme_to_etree_2_0'",
         DeserializationWarning, stacklevel=2
@@ -928,7 +1183,7 @@ def scheme_to_ows_stream(
                         "exclusive parameters")
     if data_serializer is None:
         if pickle_fallback:
-            data_serializer = default_serializer_with_pickle_fallback
+            data_serializer = unsafe_serializer
         else:
             data_serializer = default_serializer
 
@@ -938,7 +1193,7 @@ def scheme_to_ows_stream(
     tree.write(stream, encoding="utf-8", xml_declaration=True)
 
 
-def indent(element, level=0, indent="\t"):
+def indent(element: Element, level: int = 0, indent: str = "\t") -> None:
     """
     Indent an instance of a :class:`Element`. Based on
     (http://effbot.org/zone/element-lib.htm#prettyprint).
@@ -982,7 +1237,7 @@ class UnserializableTypeError(TypeError):
     node: Optional[SchemeNode] = None
 
 
-def dumps(obj, format="literal", indent=4):
+def dumps(obj, format: DataFormat = "literal", indent: int = 4):
     """
     Serialize `obj` using `format` ('json' or 'literal') and return its
     string representation.
