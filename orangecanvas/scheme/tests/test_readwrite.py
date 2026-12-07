@@ -2,6 +2,7 @@
 Test read write
 """
 import io
+import os
 import math
 from functools import partial
 
@@ -264,13 +265,112 @@ class TestReadWrite(test.QAppTestCase):
 
         self.assertIsInstance(errors[0], readwrite.UnsupportedPickleFormatError)
         self.assertIs(errors[0].node, workflow.nodes[0])
-        self.assertIsInstance(warnings[0], readwrite.DeserializationWarning)
+        self.assertIsInstance(warnings[0], readwrite.PickleDataWarning)
         self.assertIs(warnings[0].node, workflow.nodes[0])
+
+    def test_pickle_fallback_respects_widget_allowed_types(self):
+        # A custom type declared in the widget's allowed_property_types
+        # round-trips through the safe (restricted) path, without any
+        # unsafe deserializer.
+        reg = _registry_with_allowed_types()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"))
+        workflow.add_node(node)
+        node.properties = {"p": _PicklableProp(42)}
+        f = io.BytesIO()
+        workflow.save_to(
+            f, data_serializer=readwrite.default_serializer_with_pickle_fallback)
+        w2 = Scheme()
+        w2.load_from(
+            io.BytesIO(f.getvalue()), registry=reg,
+            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+        self.assertEqual(w2.nodes[0].properties, {"p": _PicklableProp(42)})
+
+        # The same payload is refused for a widget that does not declare
+        # the type in its allowed_property_types.
+        reg2 = small_testing_registry()
+        w3 = Scheme()
+        errors, warnings = [], []
+        w3.load_from(
+            io.BytesIO(f.getvalue()), registry=reg2,
+            error_handler=errors.append, warning_handler=warnings.append,
+            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], readwrite.UnsafeUnpicklingError)
+        self.assertIn("_PicklableProp", errors[0].name)
+        self.assertIs(errors[0].node, w3.nodes[0])
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], readwrite.PickleDataWarning)
+        self.assertIn("_PicklableProp", str(warnings[0]))
+
+    def test_hostile_pickle_refused_with_pickle_data_warning(self):
+        # A pickle payload containing a disallowed type (os.system) must
+        # be refused with UnsafeUnpicklingError and PickleDataWarning;
+        # the node is loaded without properties and marked with the
+        # deserialization error.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"))
+        workflow.add_node(node)
+        node.properties = {"evil": os.system}
+        f = io.BytesIO()
+        workflow.save_to(f, data_serializer=readwrite.unsafe_serializer)
+        contents = f.getvalue()
+
+        w2 = Scheme()
+        errors, warnings = [], []
+        w2.load_from(
+            io.BytesIO(contents), registry=reg,
+            error_handler=errors.append, warning_handler=warnings.append,
+            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], readwrite.UnsafeUnpicklingError)
+        self.assertIn("system", errors[0].name)
+        self.assertIs(errors[0].node, w2.nodes[0])
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], readwrite.PickleDataWarning)
+        self.assertIn("system", str(warnings[0]))
+        # the offending properties were not restored
+        self.assertNotIn("evil", w2.nodes[0].properties)
+        # the node is marked with a QObject dynamic property describing
+        # the error
+        self.assertIsNotNone(
+            w2.nodes[0].property("__ows_data_deserialization_error"))
 
 
 class Obj:
     def __eq__(self, other):
         return isinstance(other, Obj)
+
+
+class _PicklableProp:
+    """Module-level property class for allowed_property_types tests."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __reduce__(self):
+        return (_PicklableProp, (self.value,))
+
+    def __eq__(self, other):
+        return (isinstance(other, _PicklableProp)
+                and self.value == other.value)
+
+
+def _registry_with_allowed_types():
+    """Registry with a widget allowing _PicklableProp in pickle format."""
+    reg = WidgetRegistry()
+    reg.register_category(CategoryDescription("Constants"))
+    reg.register_widget(
+        WidgetDescription(
+            name="one",
+            id="one",
+            qualified_name="one",
+            outputs=[OutputSignal("value", "int")],
+            allowed_property_types=[f"{__name__}:_PicklableProp"],
+        )
+    )
+    return reg
 
 
 def foo_registry(with_replaces=True):
