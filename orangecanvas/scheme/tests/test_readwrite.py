@@ -2,6 +2,7 @@
 Test read write
 """
 import io
+import math
 from functools import partial
 
 from xml.etree import ElementTree as ET
@@ -217,6 +218,29 @@ class TestReadWrite(test.QAppTestCase):
             data_deserializer=readwrite.unsafe_deserializer
         )
         self.assertEqual(node.properties, w1.nodes[0].properties)
+
+    def test_properties_serialize_pickle_fallback_non_finite_float(self):
+        # Non-finite floats can not be represented as python literals;
+        # serialization must fall back to pickle instead of raising.
+        reg = small_testing_registry()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": float("inf"), "b": float("-inf"),
+                           "c": float("nan")}
+
+        data, format_ = readwrite.default_serializer_with_pickle_fallback(node)
+        self.assertEqual(format_, "pickle")
+
+        restored = readwrite.default_deserializer_with_pickle_fallback(data, format_)
+        self.assertEqual(restored["a"], float("inf"))
+        self.assertEqual(restored["b"], float("-inf"))
+        self.assertTrue(math.isnan(restored["c"]))
+
+        # literal_dumps itself must raise UnserializableTypeError
+        # (a TypeError subclass) for non-finite floats.
+        with self.assertRaises(readwrite.UnserializableTypeError):
+            readwrite.literal_dumps({"x": float("inf")})
+        with self.assertRaises(readwrite.UnserializableTypeError):
+            readwrite.literal_dumps(float("nan"), relaxed_types=False)
 
     def test_properties_deserialize_error_handler(self):
         reg = small_testing_registry()

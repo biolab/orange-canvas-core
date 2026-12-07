@@ -1322,7 +1322,12 @@ def literal_dumps(obj, indent=None, relaxed_types=True):
     ------
     TypeError
         If obj contains non builtin types that cannot be represented as a
-        literal value.
+        literal value. Non-finite floats (``inf``, ``nan``) also raise
+        :exc:`TypeError` (specifically
+        :exc:`~.readwrite.UnserializableTypeError`, a subclass of
+        ``TypeError``) so that callers such as
+        :func:`default_serializer_with_pickle_fallback` can catch them
+        and fall back to pickle serialization.
 
     ValueError
         If obj is a recursive structure.
@@ -1337,8 +1342,9 @@ def literal_dumps(obj, indent=None, relaxed_types=True):
 
     def check(obj):
         if type(obj) == float and not math.isfinite(obj):
-            raise TypeError("Non-finite values can not be "
-                            "serialized as a python literal")
+            raise UnserializableTypeError(
+                "Non-finite values can not be "
+                "serialized as a python literal")
 
         if type(obj) in builtins:
             return True
@@ -1358,8 +1364,9 @@ def literal_dumps(obj, indent=None, relaxed_types=True):
 
     def check_relaxed(obj):
         if isinstance(obj, numbers.Real) and not math.isfinite(obj):
-            raise TypeError("Non-finite values can not be "
-                            "serialized as a python literal")
+            raise UnserializableTypeError(
+                "Non-finite values can not be "
+                "serialized as a python literal")
 
         if type(obj) in builtins:
             return True
