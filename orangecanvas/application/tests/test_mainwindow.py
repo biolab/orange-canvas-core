@@ -158,6 +158,27 @@ class Obj:
     pass
 
 
+def _create_payload_marker_file(path):
+    """Create a payload marker file at `path`."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("payload executed")
+
+
+class Payload:
+    """Test payload that executes a side effect when unpickled.
+
+    Pickling an instance emits a pickle stream referencing the
+    :func:`_create_payload_marker_file` function and the marker path.
+    Unpickling calls the function and creates the file at
+    ``marker_path``.
+    """
+    def __init__(self, marker_path: str):
+        self.marker_path = marker_path
+
+    def __reduce__(self):
+        return (_create_payload_marker_file, (self.marker_path,))
+
+
 class TestMainWindowLoad(TestMainWindowBase):
     filename = ""
 
@@ -471,6 +492,72 @@ class TestMainWindowLoad(TestMainWindowBase):
                 return_value=QMessageBox.Abort) as mock:
             w.load_scheme(self.filename)
             mock.assert_not_called()
+
+    def test_load_ows_payload_not_executed(self):
+        """A malicious pickle payload in a .ows file must never execute."""
+        w = self.w
+        marker = os.path.join(tempfile.gettempdir(), "orange-ows-rce-marker")
+        try:
+            workflow = Scheme()
+            node = SchemeNode(self.registry.widget("one"), title="evil")
+            node.properties = {"a": Payload(marker)}
+            workflow.add_node(node)
+            with open(self.filename, "wb") as f:
+                workflow.save_to(f, pickle_fallback=True)
+
+            # Abort: nothing is loaded, nothing executes.
+            with self.patch_messagebox_exec(QMessageBox.Abort):
+                w.load_scheme(self.filename)
+            self.assertFalse(os.path.exists(marker))
+
+            # No: the structure is loaded but the unsafe settings are
+            # discarded -- without executing the payload.
+            with self.patch_messagebox_exec(QMessageBox.No):
+                w.load_scheme(self.filename)
+            self.assertFalse(
+                os.path.exists(marker),
+                msg="malicious .ows payload was executed during load",
+            )
+            nodes = w.current_document().scheme().nodes
+            self.assertEqual(len(nodes), 1)
+            self.assertEqual(nodes[0].properties, {})
+        finally:
+            if os.path.exists(marker):
+                os.remove(marker)
+
+    def test_load_swp_payload_not_executed(self):
+        """A malicious SWP payload must never execute during load."""
+        w = self.w
+        marker = os.path.join(tempfile.gettempdir(), "orange-swp-rce-marker")
+        es = ExitStack()
+        with (es, temp_named_file("", delete=False) as tf):
+            @es.callback
+            def cleanup():
+                if os.path.exists(marker):
+                    os.remove(marker)
+                if os.path.exists(tf):
+                    os.remove(tf)
+
+            with open(tf, "wb") as f:
+                pickle.dump(({}, [Payload(marker)]), f)
+
+            # Sanity check: the payload is live -- unrestricted
+            # unpickling executes it and creates the marker file.
+            with open(tf, "rb") as f:
+                pickle.loads(f.read())
+            self.assertTrue(os.path.exists(marker))
+            os.remove(marker)
+
+            with self.patch_messagebox_exec(QMessageBox.Ok):
+                w.load_swp_from(tf)
+
+            # The restricted unpickler must have blocked the payload...
+            self.assertFalse(
+                os.path.exists(marker),
+                msg="malicious SWP payload was executed during load",
+            )
+            # ...and the corrupted swp file should have been deleted.
+            self.assertFalse(os.path.exists(tf))
 
     def test_save_swp(self):
         w = self.w
