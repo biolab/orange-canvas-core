@@ -446,6 +446,11 @@ application/canvasmain.py:
             Save As ...: Shrani kot ...
             action-save-as: false
             Save current workflow as.: Shrani trenutni delotok z novi imenom
+            Save Safe Copy: Shrani varno kopijo
+            action-save-safe-copy: false
+            'Save a copy of the current workflow that can be safely ': 'Shranite kopijo trenutnega delovnega toka, ki jo je mogoče varno deliti. '
+            'shared. Node parameters that cannot be serialized safely ': 'Parametri vozlišč, ki jih ni mogoče varno serializirati, '
+            are omitted.: so izpuščeni.
             Save Workflow Image as SVG ...: Shrani sliko delotoka kot SVG...
             action-save-to-svg.: false
             Save workflow image as SVG.: Shrani sliko delotoka kot SVG.
@@ -657,14 +662,8 @@ application/canvasmain.py:
         def `save_scheme_to`:
             untitled: nepoimenovan
             basedir: false
+        def `_save_buffer_to_file`:
             wb: false
-            \n: false
-            '  - {n}': false
-            \n  ... and {len(lost_nodes) - 10} more: \n  ... in še {len(lost_nodes) - 10}
-            Some workflow data was not saved.: Nekateri podatki o poteku dela niso bili shranjeni
-            Data Loss Warning: Opozorilo o izgubi podatkov
-            'The following nodes lost their parameters because ': 'Naslednja vozlišča so izgubila svoje parametre, ker '
-            they contain unserializable data:: vsebujejo podatke, ki jih ni mogoče serializirati:
             FileNotFoundError saving '%s': false
             'Workflow "%s" could not be saved. The path does ': 'Delotoka "%s" ni mogoče shraniti. '
             not exist: Pot ne obstaja.
@@ -676,10 +675,26 @@ application/canvasmain.py:
             another location.: drugo mapo.
             OSError saving '%s': false
             Workflow "%s" could not be saved.: Delotoka "%s" ni mogoče shraniti.
-            Error saving %r to %r: false
+            Error saving '%s': false
             'An error occurred while trying to save workflow ': Napaka pri shranjevanju delotoka
             '"%s" to "%s"': '"%s" v "%s"'
             Error saving %s: Napaka pri shranjevanju %s
+        def `save_safe_copy`:
+            last-scheme-dir: false
+            .ows: false
+            Save Safe Copy of Orange Workflow File: Shrani varno kopijo datoteke delovnega toka
+            save-safe-copy-filedialog: false
+            Orange Workflow (*.ows): Orangov delotok (*.ows)
+        def `save_safe_copy_to`:
+            untitled: nepoimenovan
+            basedir: false
+            \n: false
+            '  - {n}': false
+            \n  ... and {len(lost_nodes) - 10} more: \n  ... in še {len(lost_nodes) - 10}
+            Some workflow data was not saved.: Nekateri podatki o poteku dela niso bili shranjeni
+            Data Loss Warning: Opozorilo o izgubi podatkov
+            'The following nodes lost their parameters because ': 'Naslednja vozlišča so izgubila svoje parametre, ker '
+            they contain data that cannot be saved safely:: vsebujejo podatke, ki jih ni mogoče shraniti varno:
         def `save_swp_to`:
             wb: false
             Could not write swp file %r.: false
@@ -1431,20 +1446,6 @@ application/utils/trustedworkflows.py:
             Discard Unsafe Content: Zavrzi nevarno vsebino
             'Load the file only partially, stripping out all the ': 'Datoteko naložite le delno in odstranite '
             unsafe content.: vso nevarno vsebino.
-        def `save_unsafe_contents_dialog`:
-            Unserializable Contents: Neserializirana vsebina
-            'The workflow contains parameters that cannot be ': 'Delovni tok vsebuje parametre, ki jih ni mogoče '
-            serialized in a safe format.<br/>: varno deserializirati.<br/>
-            Would you like to save a partial workflow anyway?: Ali želite vseeno shraniti delni potek dela?
-            'Workflow structure will be saved but some node ': 'Struktura poteka dela bo shranjena, vendar bodo nekateri '
-            parameters will be lost.: parametri vozlišč izgubljeni.
-            Save Anyway: Vseeno shrani
-            'Save the complete workflow using unrestricted pickle. ': 'Shranite celoten potek dela. '
-            'Loading such a workflow will require explicit user ': 'Nalaganje takega poteka dela bo zahtevalo izrecno potrditev '
-            confirmation because it may execute arbitrary code.: uporabnika, ker lahko izvede poljubno kodo.
-            Discard Unserializable Data: Zavrzi neserializirane podatke
-            'The saved workflow will not be complete. ': Shranjeni potek dela ne bo dokončan.
-            Some parameters will not be restored: Nekateri parametri ne bodo obnovljeni.
 canvas/__init__.py:
     scene: false
     layout: false
@@ -3227,6 +3228,13 @@ scheme/node.py:
         def `__str__`:
             SchemeNode(description_id=%r, title=%r, ...): false
 scheme/readwrite.py:
+    class `PickleFallback`:
+        none: false
+        restricted: false
+        unrestricted: false
+    def `_normalize_pickle_fallback`:
+        'Invalid pickle_fallback value: {value!r}; expected a ': false
+        PickleFallback member, bool or None: false
     def `_ast_parse_expr`:
         <source>: false
         eval: false
@@ -3347,9 +3355,28 @@ scheme/readwrite.py:
         literal: false
     def `default_deserializer_with_pickle_fallback`:
         pickle: false
+        "'allowed' requires the default RestrictedUnpickler; ": false
+        do not pass a custom unpickler_class: false
         ascii: false
+    def `strip_unsafe_data`:
+        pickle: false
+        ascii: false
+        'The settings for {node.title!r} contain data ': false
+        that cannot be restored safely ({err}).: false
+    def `_safe_scheme_to_interm`:
+        Scheme: false
+        def `error_handler`:
+            node: false
+            'The settings for {node.title!r} contain data that ': false
+            cannot be serialized safely.: false
+            Could not serialize node data ({err}).: false
+    def `safe_scheme_to_ows_stream`:
+        Scheme: false
+        utf-8: false
     def `scheme_load`:
         Scheme: false
+        'data_deserializer and pickle_fallback are mutually ': false
+        exclusive parameters: false
         "The file contains unsafe pickle data: '{err.name}'. ": false
         The settings for '{node_d.title}' were not restored.: false
         'The file contains unsafe pickle data. ': false
@@ -3366,6 +3393,9 @@ scheme/readwrite.py:
         for {node.description.name!r}.: false
     def `scheme_to_interm`:
         Scheme: false
+        'data_serializer and pickle_fallback are mutually ': false
+        exclusive parameters: false
+        node: false
         text: false
         arrow: false
         2.0: false
@@ -3792,13 +3822,6 @@ utils/pickle.py:
             .: false
     def `qualname`:
         {obj.__module__}:{obj.__qualname__}: false
-    class `RestrictedPickler`:
-        class `DispatchTable`:
-            def `__missing__`:
-                Callable[[Any], None]: false
-                {key.__module__}:{key.__qualname__}: false
-                def `reduce_raise_error`:
-                    "'{key}' is not registered for pickling.": false
 utils/pkgmeta.py:
     Distribution: false
     EntryPoint: false
