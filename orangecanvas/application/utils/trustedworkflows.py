@@ -142,36 +142,3 @@ class TrustedWorkflowsManager:
             "unsafe content."
         ))
         return mbox
-
-    def save_unsafe_contents_dialog(self) -> QMessageBox:
-        """Return dialog for unserializable workflow contents."""
-        tr = self._tr
-        mb = QMessageBox(
-            self._parent, windowTitle=tr("Unserializable Contents"),
-            icon=QMessageBox.Warning,
-            text=tr(
-                "The workflow contains parameters that cannot be "
-                "serialized in a safe format.<br/>"
-                "Would you like to save a partial workflow anyway?"),
-            informativeText=tr(
-                "Workflow structure will be saved but some node "
-                "parameters will be lost."
-            ),
-            standardButtons=(
-                QMessageBox.Discard | QMessageBox.Save | QMessageBox.Abort
-            ),
-        )
-        mb.setEscapeButton(QMessageBox.Abort)
-        mb.setDefaultButton(QMessageBox.Save)
-        b = mb.button(QMessageBox.Save)
-        b.setText(tr("Save Anyway"))
-        b.setToolTip(tr(
-            "Save the complete workflow using unrestricted pickle. "
-            "Loading such a workflow will require explicit user "
-            "confirmation because it may execute arbitrary code."))
-        b = mb.button(QMessageBox.Discard)
-        b.setText(tr("Discard Unserializable Data"))
-        b.setToolTip(tr("The saved workflow will not be complete. "
-                        "Some parameters will not be restored"))
-        mb.setAttribute(Qt.WA_DeleteOnClose)
-        return mb

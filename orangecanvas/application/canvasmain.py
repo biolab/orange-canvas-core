@@ -438,6 +438,16 @@ class CanvasMainWindow(QMainWindow):
             triggered=self.save_scheme_as,
             shortcut=QKeySequence.SaveAs,
         )
+        self.save_safe_copy_action = QAction(
+            self.tr("Save Safe Copy"), self,
+            objectName="action-save-safe-copy",
+            toolTip=self.tr(
+                "Save a copy of the current workflow that can be safely "
+                "shared. Node parameters that cannot be serialized safely "
+                "are omitted."
+            ),
+            triggered=self.save_safe_copy,
+        )
         self.save_as_svg_action = QAction(
             self.tr("Save Workflow Image as SVG ..."), self,
             objectName="action-save-to-svg.",
@@ -687,6 +697,7 @@ class CanvasMainWindow(QMainWindow):
         sep.setObjectName("close-window-actions-separator")
         file_menu.addAction(self.save_action)
         file_menu.addAction(self.save_as_action)
+        file_menu.addAction(self.save_safe_copy_action)
         file_menu.addAction(self.save_as_svg_action)
         sep = file_menu.addSeparator()
         sep.setObjectName("save-actions-separator")
@@ -1655,24 +1666,10 @@ class CanvasMainWindow(QMainWindow):
 
     def save_scheme_to(self, scheme: Scheme, filename: str) -> bool:
         """
-        Save a Scheme instance `scheme` to `filename`. On success return
-        `True`, else show a message to the user explaining the error and
-        return `False`.
+        Save a Scheme instance `scheme` to `filename` using unrestricted
+        (unsafe) serialization. On success return `True`, else show a
+        message to the user explaining the error and return `False`.
         """
-        lost_nodes: list[str] = []  # Track nodes whose data was dropped
-
-        def partial_serializer(node: SchemeNode) -> tuple[Any, str] | None:
-            """Serializer that skips nodes whose properties cannot be serialized."""
-            try:
-                serializer = readwrite._resolve_default_serializer(
-                    readwrite.default_serializer_with_pickle_fallback,
-                    node.description
-                )
-                return serializer(node)
-            except Exception:  # pylint: disable=broad-except
-                lost_nodes.append(node.title or str(node))
-                return None
-
         dirname, basename = os.path.split(filename)
         title = scheme.title or "untitled"
 
@@ -1680,55 +1677,35 @@ class CanvasMainWindow(QMainWindow):
         # existing scheme file if `scheme.save_to` raises an error.
         buffer = io.BytesIO()
         scheme.set_runtime_env("basedir", os.path.abspath(dirname))
-        serializer: Callable[[SchemeNode], tuple[Any, str] | None]
-        try:
-            scheme.save_to(
-                buffer, pretty=True,
-                data_serializer=readwrite.default_serializer_with_pickle_fallback
-            )
-        except (readwrite.UnserializableTypeError,
-                readwrite.UnserializableValueError):
-            mbox = self._trusted_workflows.save_unsafe_contents_dialog()
-            res = mbox.exec()
-            if res == QMessageBox.Abort:
-                return False
-            elif res == QMessageBox.Discard:
-                serializer = partial_serializer
-            else:
-                serializer = readwrite.unsafe_serializer
-            buffer.truncate(0)
-            scheme.save_to(
-                buffer, pretty=True, data_serializer=serializer
-            )
+        scheme.save_to(
+            buffer, pretty=True,
+            data_serializer=readwrite.unsafe_serializer
+        )
 
+        if not self._save_buffer_to_file(buffer, filename, title, basename):
+            return False
+
+        self.clear_swp()
+
+        # Add this workflow's hash to the trusted list, invalidating
+        # any previously trusted hash of the overwritten file.
+        buffer.seek(0)
+        self._trusted_workflows.add_trusted_hash(
+            self._trusted_workflows.workflow_file_hash(buffer),
+            path=filename)
+        return True
+
+    def _save_buffer_to_file(
+            self, buffer: IO[bytes], filename: str,
+            title: str, basename: str) -> bool:
+        """Write the contents of `buffer` to `filename`.
+
+        On success return `True`, else show a message to the user
+        explaining the error and return `False`.
+        """
         try:
             with open(filename, "wb") as f:
                 f.write(buffer.getvalue())
-            self.clear_swp()
-
-            # Add this workflow's hash to the trusted list, invalidating
-            # any previously trusted hash of the overwritten file.
-            buffer.seek(0)
-            self._trusted_workflows.add_trusted_hash(
-                self._trusted_workflows.workflow_file_hash(buffer),
-                path=filename)
-
-            # Warn about lost data when using partial_serializer
-            if lost_nodes:
-                node_list = "\n".join(f"  - {n}" for n in lost_nodes[:10])
-                if len(lost_nodes) > 10:
-                    node_list += f"\n  ... and {len(lost_nodes) - 10} more"
-                message_warning(
-                    self.tr('Some workflow data was not saved.'),
-                    title=self.tr("Data Loss Warning"),
-                    informative_text=self.tr(
-                        "The following nodes lost their parameters because "
-                        "they contain unserializable data:"
-                    ),
-                    details=node_list,
-                    parent=self,
-                )
-
             return True
         except FileNotFoundError:
             log.error("FileNotFoundError saving '%s'", filename,
@@ -1762,7 +1739,7 @@ class CanvasMainWindow(QMainWindow):
                 parent=self
             )
         except Exception:  # pylint: disable=broad-except
-            log.error("Error saving %r to %r", scheme, filename, exc_info=True)
+            log.error("Error saving '%s'", filename, exc_info=True)
             message_critical(
                 self.tr('An error occurred while trying to save workflow '
                         '"%s" to "%s"') % (title, basename),
@@ -1771,6 +1748,100 @@ class CanvasMainWindow(QMainWindow):
                 parent=self
             )
         return False
+
+    def save_safe_copy(self):
+        """
+        Ask the user for a filename and save a copy of the current
+        workflow there using safe serialization only. The current
+        document is left unmodified.
+        """
+        document = self.current_document()
+        curr_scheme = document.scheme()
+        assert curr_scheme is not None
+        title = self.__title_for_scheme(curr_scheme)
+        settings = self._settings()
+
+        if document.path():
+            start_dir = document.path()
+        else:
+            start_dir = settings.value("last-scheme-dir", "", type=str)
+            if not os.path.isdir(start_dir):
+                start_dir = user_documents_path()
+            start_dir = os.path.join(start_dir, title + ".ows")
+
+        dialog = QFileDialog(
+            self,
+            windowTitle=self.tr("Save Safe Copy of Orange Workflow File"),
+            directory=start_dir,
+            fileMode=QFileDialog.AnyFile,
+            acceptMode=QFileDialog.AcceptSave,
+            windowModality=Qt.WindowModal,
+            objectName="save-safe-copy-filedialog",
+            defaultSuffix=".ows"
+        )
+        dialog.setNameFilter(self.tr("Orange Workflow (*.ows)"))
+        dialog.deleteLater()
+        if dialog.exec():
+            filename = dialog.selectedFiles()[0]
+            settings.setValue("last-scheme-dir", os.path.dirname(filename))
+            return self.save_safe_copy_to(curr_scheme, filename)
+        return False
+
+    def save_safe_copy_to(self, scheme: Scheme, filename: str) -> bool:
+        """
+        Save a Scheme instance `scheme` to `filename` using safe
+        serialization only. Node properties that cannot be serialized
+        safely are omitted, and the user is warned about the data loss.
+        The saved file contains no unsafe pickle data, so its hash is
+        not added to the trusted list and the swap file is not cleared
+        (the current document remains modified). On success return
+        `True`, else show a message to the user explaining the error
+        and return `False`.
+        """
+        lost_nodes: list[str] = []  # Track nodes whose data was dropped
+
+        def partial_serializer(node: SchemeNode) -> tuple[Any, str] | None:
+            """Serializer that skips nodes that cannot be serialized safely."""
+            try:
+                serializer = readwrite._resolve_default_serializer(
+                    readwrite.default_serializer_with_pickle_fallback,
+                    node.description
+                )
+                return serializer(node)
+            except Exception:  # pylint: disable=broad-except
+                lost_nodes.append(node.title or str(node))
+                return None
+
+        dirname, basename = os.path.split(filename)
+        title = scheme.title or "untitled"
+
+        # First write the scheme to a buffer so we don't truncate an
+        # existing scheme file if `scheme.save_to` raises an error.
+        buffer = io.BytesIO()
+        scheme.set_runtime_env("basedir", os.path.abspath(dirname))
+        scheme.save_to(
+            buffer, pretty=True, data_serializer=partial_serializer
+        )
+
+        if not self._save_buffer_to_file(buffer, filename, title, basename):
+            return False
+
+        # Warn about the data that could not be saved safely.
+        if lost_nodes:
+            node_list = "\n".join(f"  - {n}" for n in lost_nodes[:10])
+            if len(lost_nodes) > 10:
+                node_list += f"\n  ... and {len(lost_nodes) - 10} more"
+            message_warning(
+                self.tr('Some workflow data was not saved.'),
+                title=self.tr("Data Loss Warning"),
+                informative_text=self.tr(
+                    "The following nodes lost their parameters because "
+                    "they contain unserializable data:"
+                ),
+                details=node_list,
+                parent=self,
+            )
+        return True
 
     def save_swp(self):
         """

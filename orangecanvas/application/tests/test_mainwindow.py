@@ -246,7 +246,8 @@ class TestMainWindowLoad(TestMainWindowBase):
                    return_value=return_value) as f:
             yield f
 
-    def test_save_unsafe_warn(self):
+    def test_save_unsafe_no_dialog(self):
+        """Normal save writes unrestricted pickle without asking."""
         w = self.w
         doc = w.current_document()
         doc.setPath(self.filename)
@@ -257,25 +258,16 @@ class TestMainWindowLoad(TestMainWindowBase):
         def contents():
             with open(self.filename, "r", encoding="utf-8") as f:
                 return f.read()
-        with self.patch_messagebox_exec(QMessageBox.Abort) as f:
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Abort) as f:
             w.save_scheme()
-            f.assert_called_with()
-            self.assertEqual(contents(), "")
-        with self.patch_messagebox_exec(QMessageBox.Discard) as f:
-            w.save_scheme()
-            f.assert_called_with()
-            self.assertNotIn("pickle", contents())
-
-        with self.patch_messagebox_exec(QMessageBox.Save) as f:
-            w.save_scheme()
-            f.assert_called_with()
+            f.assert_not_called()
             self.assertIn("pickle", contents())
 
-    def test_save_unsafe_warn_data_loss(self):
-        """Verify that partial save tracks and reports lost nodes."""
+    def test_save_safe_copy_drops_unsafe_data(self):
+        """Safe copy omits unserializable data and warns about the loss."""
         w = self.w
         doc = w.current_document()
-        doc.setPath(self.filename)
 
         # Create two nodes — both with unserializable data
         node1 = SchemeNode(self.registry.widget("one"), title="NodeAlpha")
@@ -286,18 +278,19 @@ class TestMainWindowLoad(TestMainWindowBase):
         node2.properties = {"b": object()}
         doc.addNode(node2)
 
-        # Partial save with 2 lost nodes.
-        # Use side_effect for the two sequential QMessageBox.exec() calls:
-        #   1. unsafe contents dialog -> Discard
-        #   2. data loss warning dialog -> Ok
         with patch.object(QMessageBox, "exec",
-                          side_effect=[QMessageBox.Discard, QMessageBox.Ok]):
-            w.save_scheme()
+                          return_value=QMessageBox.Ok) as f:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            f.assert_called()
 
-        # Verify the file doesn't contain pickle (partial save)
+        # Verify the safe copy doesn't contain pickle
         with open(self.filename, "r", encoding="utf-8") as f:
             contents = f.read()
         self.assertNotIn("pickle", contents)
+
+        # Safe copies are not added to the trusted list.
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
 
     def test_load_unsafe_ask(self):
         w = self.w
@@ -444,8 +437,7 @@ class TestMainWindowLoad(TestMainWindowBase):
         node.properties = {"a": object()}
         doc.addNode(node)
 
-        with self.patch_messagebox_exec(QMessageBox.Save):
-            w.save_scheme()
+        w.save_scheme()
 
         with open(self.filename, "rb") as f:
             file_hash = w._trusted_workflows.workflow_file_hash(f)
@@ -469,16 +461,14 @@ class TestMainWindowLoad(TestMainWindowBase):
         node.properties = {"a": object()}
         doc.addNode(node)
 
-        with self.patch_messagebox_exec(QMessageBox.Save):
-            w.save_scheme()
+        w.save_scheme()
         with open(self.filename, "rb") as f:
             first_hash = w._trusted_workflows.workflow_file_hash(f)
         self.assertIn(first_hash, w._trusted_workflows.trusted_hashes())
 
         # Overwrite the same file with different contents.
         doc.addNode(SchemeNode(self.registry.widget("zero")))
-        with self.patch_messagebox_exec(QMessageBox.Save):
-            w.save_scheme()
+        w.save_scheme()
         with open(self.filename, "rb") as f:
             second_hash = w._trusted_workflows.workflow_file_hash(f)
 
