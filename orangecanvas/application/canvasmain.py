@@ -1789,44 +1789,80 @@ class CanvasMainWindow(QMainWindow):
 
     def save_safe_copy_to(self, scheme: Scheme, filename: str) -> bool:
         """
-        Save a Scheme instance `scheme` to `filename` using safe
-        serialization only. Node properties that cannot be serialized
-        safely are omitted, and the user is warned about the data loss.
+        Save a copy of the Scheme instance `scheme` to `filename`
+        containing only safe data.
+
+        The workflow is first serialized with unrestricted serialization
+        (as a normal save does), then loaded back with the restricted
+        (safe) deserializer. Node properties that cannot be restored
+        safely are dropped and the affected nodes are reported to the
+        user. The resulting safe workflow is then written to `filename`
+        with unrestricted serialization (its contents have already been
+        validated as safe by the restricted round-trip above).
+
+        Serializing directly with RestrictedPickler is deliberately
+        avoided: pickling and unpickling consult different names (for
+        example, for a class with a custom metaclass the pickler consults
+        the metaclass while the unpickler only checks the class itself),
+        so the same allow list cannot be applied symmetrically. The
+        round-trip above guarantees that the saved file can be loaded
+        back with the same restricted deserializer used to validate it.
+
         The saved file contains no unsafe pickle data, so its hash is
         not added to the trusted list and the swap file is not cleared
         (the current document remains modified). On success return
         `True`, else show a message to the user explaining the error
         and return `False`.
         """
-        lost_nodes: list[str] = []  # Track nodes whose data was dropped
-
-        def partial_serializer(node: SchemeNode) -> tuple[Any, str] | None:
-            """Serializer that skips nodes that cannot be serialized safely."""
-            try:
-                serializer = readwrite._resolve_default_serializer(
-                    readwrite.default_serializer_with_pickle_fallback,
-                    node.description
-                )
-                return serializer(node)
-            except Exception:  # pylint: disable=broad-except
-                lost_nodes.append(node.title or str(node))
-                return None
-
         dirname, basename = os.path.split(filename)
         title = scheme.title or "untitled"
+        basedir = os.path.abspath(dirname)
 
-        # First write the scheme to a buffer so we don't truncate an
-        # existing scheme file if `scheme.save_to` raises an error.
+        # 1. Serialize with unrestricted serialization, exactly as a
+        # normal save would.
         buffer = io.BytesIO()
-        scheme.set_runtime_env("basedir", os.path.abspath(dirname))
+        scheme.set_runtime_env("basedir", basedir)
         scheme.save_to(
-            buffer, pretty=True, data_serializer=partial_serializer
+            buffer, pretty=True,
+            data_serializer=readwrite.unsafe_serializer
         )
 
-        if not self._save_buffer_to_file(buffer, filename, title, basename):
+        # 2. Load it back with the restricted deserializer. Node
+        # properties that cannot be restored safely are dropped (the
+        # nodes remain, with empty properties) and the warnings are
+        # collected for the report to the user.
+        errors: List[Exception] = []
+        data_warnings: List[Warning] = []
+        safe_scheme = Scheme()
+        buffer.seek(0)
+        safe_scheme.load_from(
+            buffer,
+            registry=self.widget_registry,
+            error_handler=errors.append,
+            warning_handler=data_warnings.append,
+            data_deserializer=(
+                readwrite.default_deserializer_with_pickle_fallback
+            ),
+        )
+
+        # 3. Write the validated safe workflow with unrestricted
+        # serialization (its contents have already been checked by the
+        # restricted round-trip above).
+        safe_buffer = io.BytesIO()
+        safe_scheme.save_to(
+            safe_buffer, pretty=True,
+            data_serializer=readwrite.unsafe_serializer
+        )
+
+        if not self._save_buffer_to_file(
+                safe_buffer, filename, title, basename):
             return False
 
         # Warn about the data that could not be saved safely.
+        lost_nodes = [
+            w.node.title or str(w.node)
+            for w in data_warnings if getattr(w, "node", None) is not None
+        ]
         if lost_nodes:
             node_list = "\n".join(f"  - {n}" for n in lost_nodes[:10])
             if len(lost_nodes) > 10:
@@ -1836,7 +1872,7 @@ class CanvasMainWindow(QMainWindow):
                 title=self.tr("Data Loss Warning"),
                 informative_text=self.tr(
                     "The following nodes lost their parameters because "
-                    "they contain unserializable data:"
+                    "they contain data that cannot be saved safely:"
                 ),
                 details=node_list,
                 parent=self,

@@ -14,6 +14,7 @@ from .. import addons
 from ..outputview import TextStream
 from ..utils.addons import _QueryResult, Installable
 from ...scheme import SchemeTextAnnotation, SchemeLink, SchemeNode, Scheme
+from ...scheme import readwrite
 from ...gui.quickhelp import QuickHelpTipEvent, QuickHelp
 from ...utils.shtools import temp_named_file
 from ..utils.pickle import swp_name
@@ -21,6 +22,9 @@ from ...gui.test import QAppTestCase
 from ..canvasmain import CanvasMainWindow
 from ..widgettoolbox import WidgetToolBox
 from ...registry import tests as registry_tests
+from ...registry import (
+    WidgetRegistry, WidgetDescription, CategoryDescription, OutputSignal
+)
 from ..utils.tests.test_trustedworkflows import TestTrustedWorkflowsManager
 
 
@@ -158,6 +162,65 @@ class Obj:
     pass
 
 
+class _PicklableProp:
+    """Module-level property class for allowed_property_types tests."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __reduce__(self):
+        return (_PicklableProp, (self.value,))
+
+    def __eq__(self, other):
+        return (isinstance(other, _PicklableProp)
+                and self.value == other.value)
+
+
+class _MetaPropMeta(type):
+    """Metaclass for testing types with a custom metaclass."""
+
+
+class _MetaProp(metaclass=_MetaPropMeta):
+    """Property class with a custom metaclass, allowed by class name.
+
+    RestrictedPickler cannot serialize instances of this class even when
+    ``_MetaProp`` is in the allow list, because pickling an instance
+    consults the metaclass (``type`` of the class) while
+    RestrictedUnpickler only consults the class itself. The save-safe-copy
+    round-trip (unrestricted dump, restricted reload) validates with the
+    unpickler, so such types survive a safe copy.
+    """
+
+    def __init__(self, value):
+        self.value = value
+
+    def __reduce__(self):
+        return (_MetaProp, (self.value,))
+
+    def __eq__(self, other):
+        return isinstance(other, _MetaProp) and self.value == other.value
+
+
+def _registry_with_allowed_types():
+    """Registry with a widget allowing _PicklableProp in pickle format."""
+    reg = WidgetRegistry()
+    reg.register_category(CategoryDescription("Constants"))
+    reg.register_widget(
+        WidgetDescription(
+            name="one",
+            id="one",
+            qualified_name="one",
+            package=__package__,
+            outputs=[OutputSignal("value", "int")],
+            allowed_property_types=[
+                f"{__name__}:_PicklableProp",
+                f"{__name__}:_MetaProp",
+            ],
+        )
+    )
+    return reg
+
+
 def _create_payload_marker_file(path):
     """Create a payload marker file at `path`."""
     with open(path, "w", encoding="utf-8") as f:
@@ -291,6 +354,116 @@ class TestMainWindowLoad(TestMainWindowBase):
 
         # Safe copies are not added to the trusted list.
         self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+
+    def test_save_safe_copy_uses_allowed_property_types(self):
+        """Safe copy keeps properties whose types are in
+        allowed_property_types (restricted pickle, no data loss)."""
+        w = self.w
+        reg = _registry_with_allowed_types()
+        w.set_widget_registry(reg)
+        doc = w.current_document()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": _PicklableProp(42)}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The property was saved, so no data loss warning.
+            mock.assert_not_called()
+
+        # The property was serialized as restricted pickle.
+        with open(self.filename, "r", encoding="utf-8") as f:
+            self.assertIn("pickle", f.read())
+
+        # Reading the file back with the restricted deserializer restores
+        # the value (the type is in allowed_property_types).
+        scheme = Scheme()
+        errors = []
+        with open(self.filename, "rb") as f:
+            readwrite.scheme_load(
+                scheme, f, registry=reg,
+                data_deserializer=(
+                    readwrite.default_deserializer_with_pickle_fallback
+                ),
+                error_handler=errors.append,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(scheme.nodes[0].properties["a"], _PicklableProp(42))
+
+    def test_save_safe_copy_drops_disallowed_types(self):
+        """Safe copy drops properties whose types are not in
+        allowed_property_types and warns about the loss."""
+        w = self.w
+        reg = _registry_with_allowed_types()
+        w.set_widget_registry(reg)
+        doc = w.current_document()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The data loss warning was shown.
+            mock.assert_called_once()
+
+        # No pickle data was written.
+        with open(self.filename, "r", encoding="utf-8") as f:
+            self.assertNotIn("pickle", f.read())
+
+        # The node is preserved but its properties were dropped.
+        scheme = Scheme()
+        with open(self.filename, "rb") as f:
+            readwrite.scheme_load(
+                scheme, f, registry=reg,
+                data_deserializer=(
+                    readwrite.default_deserializer_with_pickle_fallback
+                ),
+            )
+        self.assertEqual(len(scheme.nodes), 1)
+        self.assertEqual(scheme.nodes[0].properties, {})
+
+    def test_save_safe_copy_keeps_custom_metaclass_types(self):
+        """Safe copy keeps properties of classes with a custom metaclass
+        whose name is in allowed_property_types.
+
+        RestrictedPickler cannot serialize such types (pickling an instance
+        consults the metaclass, which is not in the allow list), but the
+        save-safe-copy round-trip validates with the restricted unpickler,
+        which only consults the class name.
+        """
+        w = self.w
+        reg = _registry_with_allowed_types()
+        w.set_widget_registry(reg)
+        doc = w.current_document()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": _MetaProp(42)}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The property was saved, so no data loss warning.
+            mock.assert_not_called()
+
+        # Reading the file back with the restricted deserializer restores
+        # the value (the class name is in allowed_property_types).
+        scheme = Scheme()
+        errors = []
+        with open(self.filename, "rb") as f:
+            readwrite.scheme_load(
+                scheme, f, registry=reg,
+                data_deserializer=(
+                    readwrite.default_deserializer_with_pickle_fallback
+                ),
+                error_handler=errors.append,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(scheme.nodes[0].properties["a"], _MetaProp(42))
 
     def test_load_unsafe_ask(self):
         w = self.w
