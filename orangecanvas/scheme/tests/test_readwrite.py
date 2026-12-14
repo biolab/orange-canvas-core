@@ -4,6 +4,7 @@ Test read write
 import io
 import os
 import math
+import pickle
 from functools import partial
 
 from xml.etree import ElementTree as ET
@@ -278,12 +279,11 @@ class TestReadWrite(test.QAppTestCase):
         workflow.add_node(node)
         node.properties = {"p": _PicklableProp(42)}
         f = io.BytesIO()
-        workflow.save_to(
-            f, data_serializer=readwrite.default_serializer_with_pickle_fallback)
+        workflow.save_to(f, pickle_fallback=readwrite.PickleFallback.RESTRICTED)
         w2 = Scheme()
         w2.load_from(
             io.BytesIO(f.getvalue()), registry=reg,
-            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
         self.assertEqual(w2.nodes[0].properties, {"p": _PicklableProp(42)})
 
         # The same payload is refused for a widget that does not declare
@@ -294,7 +294,7 @@ class TestReadWrite(test.QAppTestCase):
         w3.load_from(
             io.BytesIO(f.getvalue()), registry=reg2,
             error_handler=errors.append, warning_handler=warnings.append,
-            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], readwrite.UnsafeUnpicklingError)
         self.assertIn("_PicklableProp", errors[0].name)
@@ -302,6 +302,51 @@ class TestReadWrite(test.QAppTestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIsInstance(warnings[0], readwrite.PickleDataWarning)
         self.assertIn("_PicklableProp", str(warnings[0]))
+
+    def test_pickle_fallback_policy_normalization(self):
+        # The legacy boolean form maps True to UNRESTRICTED and
+        # False/None to NONE; enum members pass through and invalid
+        # values are rejected.
+        self.assertIs(
+            readwrite._normalize_pickle_fallback(True),
+            readwrite.PickleFallback.UNRESTRICTED)
+        self.assertIs(
+            readwrite._normalize_pickle_fallback(False),
+            readwrite.PickleFallback.NONE)
+        self.assertIs(
+            readwrite._normalize_pickle_fallback(None),
+            readwrite.PickleFallback.NONE)
+        self.assertIs(
+            readwrite._normalize_pickle_fallback(
+                readwrite.PickleFallback.RESTRICTED),
+            readwrite.PickleFallback.RESTRICTED)
+        with self.assertRaises(TypeError):
+            readwrite._normalize_pickle_fallback("restricted")
+
+    def test_pickle_fallback_mutually_exclusive(self):
+        # A non-NONE pickle_fallback cannot be combined with an explicit
+        # data_serializer / data_deserializer.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        workflow.add_node(SchemeNode(reg.widget("one")))
+        with self.assertRaises(TypeError):
+            readwrite.scheme_to_ows_stream(
+                workflow, io.BytesIO(), pickle_fallback=True,
+                data_serializer=readwrite.unsafe_serializer)
+        with self.assertRaises(TypeError):
+            readwrite.scheme_load(
+                Scheme(), io.BytesIO(UNKNOWN_NODE_OWS.encode("utf-8")),
+                registry=reg,
+                data_deserializer=readwrite.unsafe_deserializer,
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+
+    def test_allowed_with_custom_unpickler_class_raises(self):
+        # 'allowed' is only meaningful with the default restricted
+        # unpickler.
+        with self.assertRaises(ValueError):
+            readwrite.default_deserializer_with_pickle_fallback(
+                "", "pickle", unpickler_class=pickle.Unpickler,
+                allowed=["x:y"])
 
     def test_hostile_pickle_refused_with_pickle_data_warning(self):
         # A pickle payload containing a disallowed type (os.system) must
@@ -322,7 +367,7 @@ class TestReadWrite(test.QAppTestCase):
         w2.load_from(
             io.BytesIO(contents), registry=reg,
             error_handler=errors.append, warning_handler=warnings.append,
-            data_deserializer=readwrite.default_deserializer_with_pickle_fallback)
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], readwrite.UnsafeUnpicklingError)
         self.assertIn("system", errors[0].name)
@@ -336,6 +381,266 @@ class TestReadWrite(test.QAppTestCase):
         # the error
         self.assertIsNotNone(
             w2.nodes[0].property("__ows_data_deserialization_error"))
+
+    def test_strip_unsafe_data_drops_disallowed_pickle(self):
+        # Pickle payloads with disallowed types are dropped (the node
+        # is kept with empty properties), links to kept nodes survive
+        # and an UnsafeDataWarning is emitted for the lost node.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        one = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        add = SchemeNode(reg.widget("add"), title="NodeBeta")
+        workflow.add_node(one)
+        workflow.add_node(add)
+        workflow.add_link(SchemeLink(one, "value", add, "left"))
+        one.properties = {"evil": os.system}
+        add.properties = {"b": 2}
+
+        desc = scheme_to_interm(
+            workflow, data_serializer=readwrite.unsafe_serializer)
+        self.assertEqual(desc.nodes[0].data.format, "pickle")
+
+        warnings = []
+        stripped = readwrite.strip_unsafe_data(
+            desc, _descriptions(workflow),
+            warning_handler=warnings.append)
+
+        # the node is kept, but its data is dropped
+        self.assertEqual(len(stripped.nodes), 2)
+        self.assertIsNone(stripped.nodes[0].data)
+        self.assertEqual(stripped.nodes[1].data.format, "literal")
+        # links between kept nodes are not affected
+        self.assertEqual(len(stripped.links), 1)
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], readwrite.UnsafeDataWarning)
+        self.assertEqual(warnings[0].node_title, "NodeAlpha")
+
+        # the stripped scheme serializes without pickle data and loads
+        # back with the restricted deserializer
+        f = io.BytesIO()
+        readwrite.interm_to_etree_2_0(stripped).write(f, encoding="utf-8")
+        self.assertNotIn(b"pickle", f.getvalue())
+        w2 = Scheme()
+        w2.load_from(
+            io.BytesIO(f.getvalue()), registry=reg,
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        self.assertEqual(len(w2.nodes), 2)
+        self.assertEqual(w2.nodes[0].properties, {})
+        self.assertEqual(len(w2.links), 1)
+
+    def test_strip_unsafe_data_keeps_allowed_pickle(self):
+        # Pickle payloads whose types are in the widget's
+        # allowed_property_types are kept unchanged.
+        reg = _registry_with_allowed_types()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        workflow.add_node(node)
+        node.properties = {"p": _PicklableProp(42)}
+
+        desc = scheme_to_interm(
+            workflow, data_serializer=readwrite.unsafe_serializer)
+        warnings = []
+        stripped = readwrite.strip_unsafe_data(
+            desc, _descriptions(workflow),
+            warning_handler=warnings.append)
+
+        self.assertEqual(warnings, [])
+        self.assertIsNotNone(stripped.nodes[0].data)
+        self.assertEqual(stripped.nodes[0].data.format, "pickle")
+
+        # the payload loads back with the restricted deserializer
+        f = io.BytesIO()
+        readwrite.interm_to_etree_2_0(stripped).write(f, encoding="utf-8")
+        w2 = Scheme()
+        w2.load_from(
+            io.BytesIO(f.getvalue()), registry=reg,
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        self.assertEqual(w2.nodes[0].properties, {"p": _PicklableProp(42)})
+
+    def test_strip_unsafe_data_keeps_literal(self):
+        # Node properties in literal format are safe to load and are
+        # left untouched.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        workflow.add_node(node)
+        node.properties = {"a": 1}
+
+        desc = scheme_to_interm(workflow)
+        warnings = []
+        stripped = readwrite.strip_unsafe_data(
+            desc, _descriptions(workflow),
+            warning_handler=warnings.append)
+
+        self.assertEqual(warnings, [])
+        self.assertEqual(stripped.nodes[0].data.format, "literal")
+        self.assertEqual(stripped.nodes[0].data.data, "{'a': 1}")
+
+    def test_safe_scheme_to_ows_stream_degrades_unserializable_nodes(self):
+        # Nodes whose properties cannot be serialized at all (a local
+        # lambda fails both the literal format and pickle) are kept
+        # with empty properties and reported, instead of failing the
+        # whole save with an exception.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        workflow.add_node(node)
+        node.properties = {"f": lambda: 1}
+
+        f = io.BytesIO()
+        warnings = []
+        readwrite.safe_scheme_to_ows_stream(
+            workflow, f, warning_handler=warnings.append)
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], readwrite.UnsafeDataWarning)
+        self.assertEqual(warnings[0].node_title, "NodeAlpha")
+
+        # the node is preserved and loads back without properties
+        w2 = Scheme()
+        w2.load_from(io.BytesIO(f.getvalue()), registry=reg)
+        self.assertEqual(len(w2.nodes), 1)
+        self.assertEqual(w2.nodes[0].properties, {})
+
+    def test_safe_scheme_to_ows_stream_drops_unsafe_data(self):
+        # End-to-end: safe serialization keeps all nodes, drops both
+        # disallowed pickle payloads and unserializable properties,
+        # keeps the safe data and warns about every loss.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        unsafe = SchemeNode(reg.widget("one"), title="NodeUnsafe")
+        unserializable = SchemeNode(reg.widget("add"), title="NodeBroken")
+        safe = SchemeNode(reg.widget("sub"), title="NodeSafe")
+        workflow.add_node(unsafe)
+        workflow.add_node(unserializable)
+        workflow.add_node(safe)
+        workflow.add_link(SchemeLink(unsafe, "value", safe, "left"))
+        unsafe.properties = {"evil": os.system}
+        unserializable.properties = {"f": lambda: 1}
+        safe.properties = {"a": 1}
+
+        f = io.BytesIO()
+        warnings = []
+        readwrite.safe_scheme_to_ows_stream(
+            workflow, f, warning_handler=warnings.append)
+        contents = f.getvalue()
+
+        self.assertNotIn(b"pickle", contents)
+        self.assertEqual(sorted(w.node_title for w in warnings),
+                         ["NodeBroken", "NodeUnsafe"])
+        self.assertTrue(all(
+            isinstance(w, readwrite.UnsafeDataWarning) for w in warnings))
+
+        w2 = Scheme()
+        errors = []
+        w2.load_from(
+            io.BytesIO(contents), registry=reg, error_handler=errors.append,
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(w2.nodes), 3)
+        by_title = {n.title: n for n in w2.nodes}
+        self.assertEqual(by_title["NodeUnsafe"].properties, {})
+        self.assertEqual(by_title["NodeBroken"].properties, {})
+        self.assertEqual(by_title["NodeSafe"].properties, {"a": 1})
+        self.assertEqual(len(w2.links), 1)
+
+    def test_safe_copy_keeps_custom_metaclass_types(self):
+        """Safe copy keeps properties of classes with a custom metaclass
+        whose name is in allowed_property_types.
+
+        The safe-copy strip pass validates payloads with the restricted
+        unpickler, which only consults the class name (not the
+        metaclass), so such types survive a safe copy.
+        """
+        reg = _registry_with_allowed_types()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        workflow.add_node(node)
+        node.properties = {"a": _MetaProp(42)}
+
+        f = io.BytesIO()
+        warnings = []
+        readwrite.safe_scheme_to_ows_stream(
+            workflow, f, warning_handler=warnings.append)
+
+        # The property was kept, so no data loss warning.
+        self.assertEqual(warnings, [])
+
+        # The payload survives as pickle and loads back with the
+        # restricted deserializer (the class name is in
+        # allowed_property_types).
+        self.assertIn(b"pickle", f.getvalue())
+        w2 = Scheme()
+        errors = []
+        w2.load_from(
+            io.BytesIO(f.getvalue()), registry=reg,
+            error_handler=errors.append,
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        self.assertEqual(errors, [])
+        self.assertEqual(w2.nodes[0].properties, {"a": _MetaProp(42)})
+
+    def test_ows_stream_restricted_matches_safe_scheme(self):
+        # scheme_to_ows_stream with pickle_fallback=RESTRICTED has the
+        # same semantics as safe_scheme_to_ows_stream: unsafe payloads
+        # are dropped (with a warning via warnings.warn) and safe data
+        # is kept.
+        reg = _registry_with_allowed_types()
+        workflow = Scheme()
+        unsafe = SchemeNode(reg.widget("one"), title="NodeUnsafe")
+        safe = SchemeNode(reg.widget("one"), title="NodeSafe")
+        workflow.add_node(unsafe)
+        workflow.add_node(safe)
+        unsafe.properties = {"evil": os.system}
+        safe.properties = {"a": 1}
+
+        f_restricted = io.BytesIO()
+        with self.assertWarns(readwrite.UnsafeDataWarning):
+            readwrite.scheme_to_ows_stream(
+                workflow, f_restricted,
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        contents = f_restricted.getvalue()
+
+        # Same result as the dedicated safe-copy function.
+        f_safe = io.BytesIO()
+        warnings = []
+        readwrite.safe_scheme_to_ows_stream(
+            workflow, f_safe, warning_handler=warnings.append)
+        self.assertEqual(contents, f_safe.getvalue())
+
+        self.assertNotIn(b"pickle", contents)
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].node_title, "NodeUnsafe")
+
+        w2 = Scheme()
+        errors = []
+        w2.load_from(
+            io.BytesIO(contents), registry=reg, error_handler=errors.append,
+            pickle_fallback=readwrite.PickleFallback.RESTRICTED)
+        self.assertEqual(errors, [])
+        by_title = {n.title: n for n in w2.nodes}
+        self.assertEqual(by_title["NodeUnsafe"].properties, {})
+        self.assertEqual(by_title["NodeSafe"].properties, {"a": 1})
+
+    def test_strip_unsafe_data_unknown_widget_is_dropped(self):
+        # A node whose qualified name has no description falls back to
+        # the empty allow list: its pickle payload is dropped.
+        reg = small_testing_registry()
+        workflow = Scheme()
+        node = SchemeNode(reg.widget("one"), title="NodeAlpha")
+        workflow.add_node(node)
+        node.properties = {"p": _PicklableProp(42)}
+
+        desc = scheme_to_interm(
+            workflow, data_serializer=readwrite.unsafe_serializer)
+        warnings = []
+        stripped = readwrite.strip_unsafe_data(
+            desc, {}, warning_handler=warnings.append)
+
+        self.assertIsNone(stripped.nodes[0].data)
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], readwrite.UnsafeDataWarning)
+        self.assertEqual(warnings[0].node_title, "NodeAlpha")
 
 
 class Obj:
@@ -357,8 +662,32 @@ class _PicklableProp:
                 and self.value == other.value)
 
 
+class _MetaPropMeta(type):
+    """Metaclass for testing types with a custom metaclass."""
+
+
+class _MetaProp(metaclass=_MetaPropMeta):
+    """Property class with a custom metaclass, allowed by class name.
+
+    RestrictedUnpickler only consults the class itself, not its
+    metaclass (``type`` of the class). The safe-copy strip pass
+    (readwrite.strip_unsafe_data) validates payloads with the
+    unpickler, so such types survive a safe copy.
+    """
+
+    def __init__(self, value):
+        self.value = value
+
+    def __reduce__(self):
+        return (_MetaProp, (self.value,))
+
+    def __eq__(self, other):
+        return isinstance(other, _MetaProp) and self.value == other.value
+
+
 def _registry_with_allowed_types():
-    """Registry with a widget allowing _PicklableProp in pickle format."""
+    """Registry with a widget allowing _PicklableProp and _MetaProp
+    in pickle format."""
     reg = WidgetRegistry()
     reg.register_category(CategoryDescription("Constants"))
     reg.register_widget(
@@ -367,10 +696,22 @@ def _registry_with_allowed_types():
             id="one",
             qualified_name="one",
             outputs=[OutputSignal("value", "int")],
-            allowed_property_types=[f"{__name__}:_PicklableProp"],
+            allowed_property_types=[
+                f"{__name__}:_PicklableProp",
+                f"{__name__}:_MetaProp",
+            ],
         )
     )
     return reg
+
+
+def _descriptions(scheme):
+    """Map qualified names of a scheme's node descriptions to the
+    descriptions themselves (for readwrite.strip_unsafe_data)."""
+    return {
+        node.description.qualified_name: node.description
+        for node in scheme.nodes
+    }
 
 
 def foo_registry(with_replaces=True):
@@ -405,6 +746,42 @@ def foo_registry(with_replaces=True):
     )
     return reg
 
+
+UNKNOWN_NODE_OWS = """<?xml version="1.0" ?>
+<scheme title="t" version="2.0">
+    <nodes>
+        <node id="0" title="One" position="0, 0" project_name=""
+              qualified_name="one" name="one" version="" />
+        <node id="1" title="Add" position="0, 0" project_name=""
+              qualified_name="add" name="add" version="" />
+        <node id="2" title="Ghost" position="0, 0" project_name=""
+              qualified_name="ghost.widget" name="ghost" version="" />
+    </nodes>
+    <links>
+        <link enabled="true" id="0" sink_channel="left" sink_node_id="1"
+              source_channel="value" source_node_id="0" />
+        <link enabled="true" id="1" sink_channel="value" sink_node_id="2"
+              source_channel="value" source_node_id="0" />
+    </links>
+    <session_state>
+        <window_groups>
+            <group name="g" default="true">
+                <window_state node_id="0">AA==</window_state>
+                <window_state node_id="2">AA==</window_state>
+            </group>
+        </window_groups>
+    </session_state>
+</scheme>
+"""
+
+REPLACED_NODE_OWS = """<?xml version="1.0" ?>
+<scheme title="t" version="2.0">
+    <nodes>
+        <node id="0" title="Bar" position="0, 0" project_name="Bar"
+              qualified_name="package.bar" name="Bar" version="" />
+    </nodes>
+</scheme>
+"""
 
 FOOBAR_v20 = """<?xml version="1.0" ?>
 <scheme title="FooBar" description="Foo to the bar" version="2.0">

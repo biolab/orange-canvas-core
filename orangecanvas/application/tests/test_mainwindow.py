@@ -176,31 +176,6 @@ class _PicklableProp:
                 and self.value == other.value)
 
 
-class _MetaPropMeta(type):
-    """Metaclass for testing types with a custom metaclass."""
-
-
-class _MetaProp(metaclass=_MetaPropMeta):
-    """Property class with a custom metaclass, allowed by class name.
-
-    RestrictedPickler cannot serialize instances of this class even when
-    ``_MetaProp`` is in the allow list, because pickling an instance
-    consults the metaclass (``type`` of the class) while
-    RestrictedUnpickler only consults the class itself. The save-safe-copy
-    round-trip (unrestricted dump, restricted reload) validates with the
-    unpickler, so such types survive a safe copy.
-    """
-
-    def __init__(self, value):
-        self.value = value
-
-    def __reduce__(self):
-        return (_MetaProp, (self.value,))
-
-    def __eq__(self, other):
-        return isinstance(other, _MetaProp) and self.value == other.value
-
-
 def _registry_with_allowed_types():
     """Registry with a widget allowing _PicklableProp in pickle format."""
     reg = WidgetRegistry()
@@ -214,7 +189,6 @@ def _registry_with_allowed_types():
             outputs=[OutputSignal("value", "int")],
             allowed_property_types=[
                 f"{__name__}:_PicklableProp",
-                f"{__name__}:_MetaProp",
             ],
         )
     )
@@ -384,9 +358,7 @@ class TestMainWindowLoad(TestMainWindowBase):
         with open(self.filename, "rb") as f:
             readwrite.scheme_load(
                 scheme, f, registry=reg,
-                data_deserializer=(
-                    readwrite.default_deserializer_with_pickle_fallback
-                ),
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED,
                 error_handler=errors.append,
             )
         self.assertEqual(errors, [])
@@ -419,51 +391,33 @@ class TestMainWindowLoad(TestMainWindowBase):
         with open(self.filename, "rb") as f:
             readwrite.scheme_load(
                 scheme, f, registry=reg,
-                data_deserializer=(
-                    readwrite.default_deserializer_with_pickle_fallback
-                ),
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED,
             )
         self.assertEqual(len(scheme.nodes), 1)
         self.assertEqual(scheme.nodes[0].properties, {})
 
-    def test_save_safe_copy_keeps_custom_metaclass_types(self):
-        """Safe copy keeps properties of classes with a custom metaclass
-        whose name is in allowed_property_types.
-
-        RestrictedPickler cannot serialize such types (pickling an instance
-        consults the metaclass, which is not in the allow list), but the
-        save-safe-copy round-trip validates with the restricted unpickler,
-        which only consults the class name.
-        """
+    def test_save_safe_copy_unserializable_data(self):
+        """Safe copy keeps nodes whose properties cannot be serialized
+        at all (with empty properties) instead of failing."""
         w = self.w
-        reg = _registry_with_allowed_types()
-        w.set_widget_registry(reg)
         doc = w.current_document()
-        node = SchemeNode(reg.widget("one"))
-        node.properties = {"a": _MetaProp(42)}
+        node = SchemeNode(self.registry.widget("one"), title="NodeAlpha")
+        # A local lambda fails both the literal format and pickle.
+        node.properties = {"f": lambda: 1}
         doc.addNode(node)
 
         with self.patch_messagebox_exec(
                 return_value=QMessageBox.Ok) as mock:
             self.assertTrue(
                 w.save_safe_copy_to(doc.scheme(), self.filename))
-            # The property was saved, so no data loss warning.
-            mock.assert_not_called()
+            # The data loss warning was shown.
+            mock.assert_called_once()
 
-        # Reading the file back with the restricted deserializer restores
-        # the value (the class name is in allowed_property_types).
-        scheme = Scheme()
-        errors = []
-        with open(self.filename, "rb") as f:
-            readwrite.scheme_load(
-                scheme, f, registry=reg,
-                data_deserializer=(
-                    readwrite.default_deserializer_with_pickle_fallback
-                ),
-                error_handler=errors.append,
-            )
-        self.assertEqual(errors, [])
-        self.assertEqual(scheme.nodes[0].properties["a"], _MetaProp(42))
+        with open(self.filename, "r", encoding="utf-8") as f:
+            contents = f.read()
+        self.assertNotIn("pickle", contents)
+        # The node is preserved but its properties were dropped.
+        self.assertIn("NodeAlpha", contents)
 
     def test_load_unsafe_ask(self):
         w = self.w

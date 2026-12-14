@@ -1325,7 +1325,7 @@ class CanvasMainWindow(QMainWindow):
         def make_scheme(
                 fileobj: IO,
                 warning_handler: Optional[Callable[[Warning], None]],
-                data_deserializer: Optional[Callable[..., Any]],
+                pickle_fallback: readwrite.PickleFallback,
         ) -> Tuple[Scheme, List[Exception]]:
             """Helper to create a Scheme from the file object."""
             new_scheme = config.workflow_constructor()
@@ -1335,7 +1335,7 @@ class CanvasMainWindow(QMainWindow):
             new_scheme.load_from(
                 fileobj, registry=self.widget_registry,
                 error_handler=errors.append, warning_handler=warning_handler,
-                data_deserializer=data_deserializer
+                pickle_fallback=pickle_fallback
             )
             return new_scheme, errors
 
@@ -1352,7 +1352,7 @@ class CanvasMainWindow(QMainWindow):
             # Safe deserialization with pickle warning as error
             new_scheme, errors = make_scheme(
                 fileobj, warning_handler=raise_pickle_data_error,
-                data_deserializer=readwrite.default_deserializer_with_pickle_fallback,
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED,
             )
         except (readwrite.UnsupportedPickleFormatError,
                 readwrite.PickleDataWarning):
@@ -1361,7 +1361,7 @@ class CanvasMainWindow(QMainWindow):
             # via the security dialog. In either case, skip re-prompting.
             if is_trusted:
                 # Skip security dialog for trusted workflows
-                data_deserializer = readwrite.unsafe_deserializer
+                pickle_fallback = readwrite.PickleFallback.UNRESTRICTED
             else:
                 # Raise a security warning message box
                 mbox = self._trusted_workflows.security_warning_dialog()
@@ -1369,16 +1369,16 @@ class CanvasMainWindow(QMainWindow):
                 if res == QMessageBox.Abort:
                     return None
                 elif res == QMessageBox.Yes:  # load with unsafe data
-                    data_deserializer = readwrite.unsafe_deserializer
+                    pickle_fallback = readwrite.PickleFallback.UNRESTRICTED
                     self._trusted_workflows.add_trusted_hash(
                         file_hash, path=path)
                 elif res == QMessageBox.No:  # load but discard unsafe data
-                    data_deserializer = readwrite.default_deserializer_with_pickle_fallback
+                    pickle_fallback = readwrite.PickleFallback.RESTRICTED
                 else:
                     assert False
             fileobj.seek(pos, os.SEEK_SET)
             new_scheme, errors = make_scheme(
-                fileobj, warning_handler=None, data_deserializer=data_deserializer
+                fileobj, warning_handler=None, pickle_fallback=pickle_fallback
             )
             # Add a message to every node where settings were not restored
             for e in list(errors):
@@ -1679,7 +1679,7 @@ class CanvasMainWindow(QMainWindow):
         scheme.set_runtime_env("basedir", os.path.abspath(dirname))
         scheme.save_to(
             buffer, pretty=True,
-            data_serializer=readwrite.unsafe_serializer
+            pickle_fallback=readwrite.PickleFallback.UNRESTRICTED
         )
 
         if not self._save_buffer_to_file(buffer, filename, title, basename):
@@ -1790,27 +1790,12 @@ class CanvasMainWindow(QMainWindow):
     def save_safe_copy_to(self, scheme: Scheme, filename: str) -> bool:
         """
         Save a copy of the Scheme instance `scheme` to `filename`
-        containing only safe data.
+        containing only data safe for unserialization.
 
-        The workflow is first serialized with unrestricted serialization
-        (as a normal save does), then loaded back with the restricted
-        (safe) deserializer. Node properties that cannot be restored
-        safely are dropped and the affected nodes are reported to the
-        user. The resulting safe workflow is then written to `filename`
-        with unrestricted serialization (its contents have already been
-        validated as safe by the restricted round-trip above).
+        The workflow is serialized with
+        :func:`.readwrite.safe_scheme_to_ows_stream`.
 
-        Serializing directly with RestrictedPickler is deliberately
-        avoided: pickling and unpickling consult different names (for
-        example, for a class with a custom metaclass the pickler consults
-        the metaclass while the unpickler only checks the class itself),
-        so the same allow list cannot be applied symmetrically. The
-        round-trip above guarantees that the saved file can be loaded
-        back with the same restricted deserializer used to validate it.
-
-        The saved file contains no unsafe pickle data, so its hash is
-        not added to the trusted list and the swap file is not cleared
-        (the current document remains modified). On success return
+        The current document remains modified. On success return
         `True`, else show a message to the user explaining the error
         and return `False`.
         """
@@ -1818,50 +1803,26 @@ class CanvasMainWindow(QMainWindow):
         title = scheme.title or "untitled"
         basedir = os.path.abspath(dirname)
 
-        # 1. Serialize with unrestricted serialization, exactly as a
-        # normal save would.
-        buffer = io.BytesIO()
         scheme.set_runtime_env("basedir", basedir)
-        scheme.save_to(
-            buffer, pretty=True,
-            data_serializer=readwrite.unsafe_serializer
-        )
-
-        # 2. Load it back with the restricted deserializer. Node
-        # properties that cannot be restored safely are dropped (the
-        # nodes remain, with empty properties) and the warnings are
-        # collected for the report to the user.
-        errors: List[Exception] = []
+        scheme.sync_node_properties()
+        # Serialize the scheme, dropping node property payloads that
+        # the restricted deserializer cannot restore. Data that cannot
+        # be saved safely is reported through data_warnings
         data_warnings: List[Warning] = []
-        safe_scheme = Scheme()
-        buffer.seek(0)
-        safe_scheme.load_from(
-            buffer,
-            registry=self.widget_registry,
-            error_handler=errors.append,
+        buffer = io.BytesIO()
+        readwrite.safe_scheme_to_ows_stream(
+            scheme, buffer,
             warning_handler=data_warnings.append,
-            data_deserializer=(
-                readwrite.default_deserializer_with_pickle_fallback
-            ),
-        )
-
-        # 3. Write the validated safe workflow with unrestricted
-        # serialization (its contents have already been checked by the
-        # restricted round-trip above).
-        safe_buffer = io.BytesIO()
-        safe_scheme.save_to(
-            safe_buffer, pretty=True,
-            data_serializer=readwrite.unsafe_serializer
-        )
+            pretty=True)
 
         if not self._save_buffer_to_file(
-                safe_buffer, filename, title, basename):
+                buffer, filename, title, basename):
             return False
 
         # Warn about the data that could not be saved safely.
         lost_nodes = [
-            w.node.title or str(w.node)
-            for w in data_warnings if getattr(w, "node", None) is not None
+            w.node_title for w in data_warnings
+            if isinstance(w, readwrite.UnsafeDataWarning) and w.node_title
         ]
         if lost_nodes:
             node_list = "\n".join(f"  - {n}" for n in lost_nodes[:10])

@@ -1,8 +1,7 @@
 import pickle
 import importlib
 from types import FunctionType
-from itertools import chain
-from typing import IO, Collection, Callable, Any, TypeVar
+from typing import IO, Collection, TypeVar
 
 T = TypeVar("T", bound=type | FunctionType)
 
@@ -72,7 +71,7 @@ class RestrictedUnpickler(pickle.Unpickler):
     #: Additional types registered via :meth:`register_pickle_safe`
     EXTRA: list[str] = []
 
-    def __init__(self, file: IO[bytes], allowed: Collection[str]=None, **kwargs):
+    def __init__(self, file: IO[bytes], allowed: Collection[str] | None = None, **kwargs):
         super().__init__(file, **kwargs)
         if allowed is None:
             allowed = set()
@@ -161,61 +160,3 @@ def qualname(obj: type | FunctionType) -> str:
         The fully-qualified name, e.g. ``"my_package.mymodule:MyClass"``.
     """
     return f"{obj.__module__}:{obj.__qualname__}"
-
-
-class RestrictedPickler(pickle.Pickler):
-    """A :class:`pickle.Pickler` subclass that restricts pickling to a whitelist.
-
-    This class prevents pickling of arbitrary objects by intercepting the
-    pickling process through :obj:`dispatch_table`. Only built-in types and
-    explicitly whitelisted custom types are permitted.
-
-    Parameters
-    ----------
-    file : IO[bytes]
-        A binary file-like object to write pickled data to.
-    allowed : Collection[str] | None
-        Fully-qualified type names (e.g. ``"my_module:MyClass"``) that are
-        permitted for pickling. If ``None``, no custom types are allowed
-        beyond built-in types and types listed in
-        :attr:`RestrictedUnpickler.EXTRA`.
-    **kwargs
-        Additional keyword arguments forwarded to
-        :class:`pickle.Pickler`.
-    """
-
-    class DispatchTable(dict):
-        """
-        A 'pickle' dispatch table restricting serialization to an allowed
-        subset.
-        """
-        #: Allowed classes/names
-        allowed: set[str]
-
-        def __init__(self, allowed):
-            super().__init__()
-            self.allowed = set(allowed)
-
-        def __missing__(self, key: T) -> "Callable[[Any], None]":
-            fullname = f"{key.__module__}:{key.__qualname__}"
-            if fullname in self.allowed:
-                # Raise KeyError to signal pickle to use the default reducer
-                # (e.g. __reduce__ or __reduce_ex__ for the type).
-                raise KeyError()
-            else:
-                # Return a 'reducer' callable to force an error when invoked.
-                def reduce_raise_error(*_args: object) -> None:
-                    raise pickle.PicklingError(
-                        f"'{key}' is not registered for pickling."
-                    )
-                return reduce_raise_error
-
-    dispatch_table: DispatchTable
-
-    def __init__(self, file: IO[bytes], allowed: Collection[str] | None = None,
-                 **kwargs) -> None:
-        super().__init__(file, **kwargs)
-        self.dispatch_table = RestrictedPickler.DispatchTable(
-            chain(RestrictedUnpickler.BUILTINS, RestrictedUnpickler.EXTRA,
-                  set(allowed) if allowed else set())
-        )

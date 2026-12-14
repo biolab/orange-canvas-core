@@ -50,7 +50,7 @@ from ..gui.utils import (
     message_information, disabled, clipboard_has_format, clipboard_data
 )
 from ..scheme import (
-    scheme, signalmanager, Scheme, SchemeNode, SchemeLink,
+    readwrite, scheme, signalmanager, Scheme, SchemeNode, SchemeLink,
     BaseSchemeAnnotation, SchemeTextAnnotation, WorkflowEvent, SchemeArrowAnnotation
 )
 from ..scheme.widgetmanager import WidgetManager
@@ -2176,7 +2176,7 @@ class SchemeEditWidget(QWidget):
             s.add_link(e)
         buff = io.BytesIO()
         try:
-            s.save_to(buff, pickle_fallback=True)
+            s.save_to(buff, pickle_fallback=readwrite.PickleFallback.UNRESTRICTED)
         except Exception:
             log.error("copyToClipboard:", exc_info=True)
             QApplication.beep()

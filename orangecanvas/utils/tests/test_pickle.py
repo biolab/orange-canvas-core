@@ -8,7 +8,7 @@ from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
 
-from orangecanvas.utils.pickle import RestrictedUnpickler, UnsafeUnpicklingError, RestrictedPickler, qualname
+from orangecanvas.utils.pickle import RestrictedUnpickler, UnsafeUnpicklingError, qualname
 
 
 class _TestPickleClass:
@@ -21,12 +21,6 @@ class _TestPickleClass:
 
     def __eq__(self, other):
         return isinstance(other, _TestPickleClass) and self.value == other.value
-
-
-class _NoReduceClass:
-    """Test class without custom ``__reduce__`` for pickling block tests."""
-    def __init__(self, value):
-        self.value = value
 
 
 class TestRestrictedUnpickle(unittest.TestCase):
@@ -220,158 +214,6 @@ class TestRestrictedUnpickle(unittest.TestCase):
         finally:
             # Restore original EXTRA list
             RestrictedUnpickler.EXTRA = RestrictedUnpickler.EXTRA[:original_len]
-
-
-class TestRestrictedPickle(unittest.TestCase):
-    """Tests for RestrictedPickler security and functionality."""
-
-    def _pickle_with_restricted(self, obj, allowed=None):
-        """Helper to pickle an object with RestrictedPickler."""
-        buf = io.BytesIO()
-        pickler = RestrictedPickler(buf, allowed=allowed)
-        pickler.dump(obj)
-        return buf.getvalue()
-
-    def _unpickle_standard(self, data):
-        """Helper to unpickle with standard pickle.Unpickler."""
-        return pickle.loads(data)
-
-    # -- Allowed built-in types --
-
-    def test_pickle_builtin_int(self):
-        """Built-in int can be pickled."""
-        data = self._pickle_with_restricted(42)
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, 42)
-
-    def test_pickle_builtin_str(self):
-        """Built-in str can be pickled."""
-        data = self._pickle_with_restricted("hello")
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, "hello")
-
-    def test_pickle_builtin_list(self):
-        """Built-in list can be pickled."""
-        data = self._pickle_with_restricted([1, 2, 3])
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, [1, 2, 3])
-
-    def test_pickle_builtin_dict(self):
-        """Built-in dict can be pickled."""
-        data = self._pickle_with_restricted({"a": 1})
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, {"a": 1})
-
-    def test_pickle_builtin_tuple(self):
-        """Built-in tuple can be pickled."""
-        data = self._pickle_with_restricted((1, 2, 3))
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, (1, 2, 3))
-
-    def test_pickle_builtin_frozenset(self):
-        """Built-in frozenset can be pickled."""
-        data = self._pickle_with_restricted(frozenset([1, 2]))
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, frozenset([1, 2]))
-
-    def test_pickle_builtin_complex(self):
-        """Built-in complex can be pickled."""
-        data = self._pickle_with_restricted(complex(1, 2))
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, complex(1, 2))
-
-    def test_pickle_builtin_range(self):
-        """Built-in range can be pickled."""
-        data = self._pickle_with_restricted(range(5))
-        result = self._unpickle_standard(data)
-        self.assertEqual(list(result), list(range(5)))
-
-    def test_pickle_builtin_decimal(self):
-        """Built-in Decimal can be pickled."""
-        data = self._pickle_with_restricted(Decimal("3.14"))
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, Decimal("3.14"))
-
-    def test_pickle_builtin_fraction(self):
-        """Built-in Fraction can be pickled."""
-        data = self._pickle_with_restricted(Fraction(2, 3))
-        result = self._unpickle_standard(data)
-        self.assertEqual(result, Fraction(2, 3))
-
-    # -- Disallowed custom types --
-
-    def test_pickle_custom_type_blocked(self):
-        """Custom types without explicit allow should raise PicklingError."""
-        obj = _TestPickleClass("secret")
-        with self.assertRaises(pickle.PicklingError):
-            self._pickle_with_restricted(obj)
-
-    def test_pickle_custom_type_without_reduce_blocked(self):
-        """Custom types without __reduce__ and not in allowed should raise PicklingError."""
-        obj = _NoReduceClass(42)
-        with self.assertRaises(pickle.PicklingError):
-            self._pickle_with_restricted(obj)
-
-    def test_pickle_custom_type_not_in_allowed(self):
-        """Custom types not in allowed set should raise PicklingError."""
-        obj = _TestPickleClass(1)
-        with self.assertRaises(pickle.PicklingError):
-            self._pickle_with_restricted(obj, allowed={"test_pickle:DifferentClass"})
-
-    # -- Custom allowed types --
-
-    def test_pickle_custom_allowed_type(self):
-        """Custom types in allowed set can be pickled."""
-        obj = _TestPickleClass(999)
-        allowed = {f"{__name__}:_TestPickleClass"}
-        data = self._pickle_with_restricted(obj, allowed=allowed)
-        result = self._unpickle_standard(data)
-        self.assertEqual(result.value, 999)
-
-    def test_pickle_custom_allowed_type_roundtrip(self):
-        """Round-trip: pickle with RestrictedPickler, unpickle with RestrictedUnpickler."""
-        obj = _TestPickleClass(42)
-        allowed = {f"{__name__}:_TestPickleClass"}
-
-        pick_buf = io.BytesIO()
-        pickler = RestrictedPickler(pick_buf, allowed=allowed)
-        pickler.dump(obj)
-        data = pick_buf.getvalue()
-
-        unpickler = RestrictedUnpickler(io.BytesIO(data), allowed=allowed)
-        result = unpickler.load()
-
-        self.assertEqual(result.value, 42)
-
-    # -- Nested structures --
-
-    def test_pickle_nested_builtin(self):
-        """Nested built-in structures can be pickled."""
-        data = self._pickle_with_restricted({
-            "numbers": [1, 2, 3],
-            "mapping": OrderedDict([("z", 26), ("a", 1)]),
-            "special": Decimal("1.5"),
-        })
-        result = self._unpickle_standard(data)
-        self.assertEqual(result["numbers"], [1, 2, 3])
-        self.assertEqual(list(result["mapping"].keys()), ["z", "a"])
-        self.assertEqual(result["special"], Decimal("1.5"))
-
-    def test_pickle_empty_collections(self):
-        """Empty collections can be pickled."""
-        data = self._pickle_with_restricted({
-            "list": [],
-            "dict": {},
-            "set": set(),
-            "frozenset": frozenset(),
-            "tuple": (),
-        })
-        result = self._unpickle_standard(data)
-        self.assertEqual(result["list"], [])
-        self.assertEqual(result["dict"], {})
-        self.assertEqual(result["set"], set())
-        self.assertEqual(result["frozenset"], frozenset())
-        self.assertEqual(result["tuple"], ())
 
 
 class TestQualname(unittest.TestCase):
