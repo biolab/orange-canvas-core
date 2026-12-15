@@ -1,5 +1,5 @@
 import sys
-import multiprocessing.pool
+from concurrent.futures import ThreadPoolExecutor
 
 from datetime import datetime
 from threading import current_thread
@@ -102,10 +102,10 @@ class TestOutputView(QAppTestCase):
                          "This is {1}\n".format(current_thread().name,
                                                 fizzbuz))
 
-        pool = multiprocessing.pool.ThreadPool(100)
-        res = pool.map_async(printer, range(10000))
-        self.qWait()
-        res.wait()
+        with ThreadPoolExecutor(max_workers=100) as executor:
+            res = executor.map(printer, range(10000))
+            self.qWait()
+            list(res)  # wait for completion
 
         # force all pending enqueued emits
         QCoreApplication.sendPostedEvents(blue, QEvent.MetaCall)
@@ -114,7 +114,6 @@ class TestOutputView(QAppTestCase):
 
         self.assertTrue(all(correct))
         self.assertEqual(len(correct), 10000)
-        pool.close()
 
     def test_excepthook(self):
         output = OutputView()
@@ -138,11 +137,10 @@ class TestOutputView(QAppTestCase):
                 # explicitly call hook (Thread class has it's own handler)
                 hook(*sys.exc_info())
 
-        pool = multiprocessing.pool.ThreadPool(10)
-        res = pool.map_async(raise_exception, range(100))
-        self.qWait(100)
-        res.wait()
-        pool.close()
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            res = executor.map(raise_exception, range(100))
+            self.qWait(100)
+            list(res)  # wait for completion
 
     def test_clone(self):
         doc = TerminalTextDocument()

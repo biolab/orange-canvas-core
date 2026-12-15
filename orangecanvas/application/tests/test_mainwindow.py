@@ -1,8 +1,9 @@
 import io
 import os
+import pickle
 import tempfile
 from unittest.mock import patch, Mock
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 from AnyQt.QtGui import QWhatsThisClickedEvent
 from AnyQt.QtWidgets import (
@@ -13,13 +14,18 @@ from .. import addons
 from ..outputview import TextStream
 from ..utils.addons import _QueryResult, Installable
 from ...scheme import SchemeTextAnnotation, SchemeLink, SchemeNode, Scheme
+from ...scheme import readwrite
 from ...gui.quickhelp import QuickHelpTipEvent, QuickHelp
 from ...utils.shtools import temp_named_file
-from ...utils.pickle import swp_name
+from ..utils.pickle import swp_name
 from ...gui.test import QAppTestCase
 from ..canvasmain import CanvasMainWindow
 from ..widgettoolbox import WidgetToolBox
 from ...registry import tests as registry_tests
+from ...registry import (
+    WidgetRegistry, WidgetDescription, CategoryDescription, OutputSignal
+)
+from ..utils.tests.test_trustedworkflows import TestTrustedWorkflowsManager
 
 
 class MainWindow(CanvasMainWindow):
@@ -37,6 +43,7 @@ class TestMainWindowBase(QAppTestCase):
         self.w = MainWindow()
         self.registry = registry_tests.small_testing_registry()
         self.w.set_widget_registry(self.registry)
+        self.clear_trusted_hashes()
 
     def tearDown(self):
         self.w.clear_swp()
@@ -44,10 +51,16 @@ class TestMainWindowBase(QAppTestCase):
         for w in MainWindow._instances:
             w.deleteLater()
         MainWindow._instances.clear()
+        self.clear_trusted_hashes()
         del self.w
         del self.registry
         self.qWait(1)
         super().tearDown()
+
+    @staticmethod
+    def clear_trusted_hashes():
+        """Delete the trusted workflow hashes from QSettings."""
+        TestTrustedWorkflowsManager.clear_trusted_hashes()
 
 
 class TestMainWindow(TestMainWindowBase):
@@ -145,6 +158,64 @@ class TestMainWindow(TestMainWindowBase):
         QApplication.sendEvent(w, ev)
 
 
+class Obj:
+    pass
+
+
+class _PicklableProp:
+    """Module-level property class for allowed_property_types tests."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __reduce__(self):
+        return (_PicklableProp, (self.value,))
+
+    def __eq__(self, other):
+        return (isinstance(other, _PicklableProp)
+                and self.value == other.value)
+
+
+def _registry_with_allowed_types():
+    """Registry with a widget allowing _PicklableProp in pickle format."""
+    reg = WidgetRegistry()
+    reg.register_category(CategoryDescription("Constants"))
+    reg.register_widget(
+        WidgetDescription(
+            name="one",
+            id="one",
+            qualified_name="one",
+            package=__package__,
+            outputs=[OutputSignal("value", "int")],
+            allowed_property_types=[
+                f"{__name__}:_PicklableProp",
+            ],
+        )
+    )
+    return reg
+
+
+def _create_payload_marker_file(path):
+    """Create a payload marker file at `path`."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("payload executed")
+
+
+class Payload:
+    """Test payload that executes a side effect when unpickled.
+
+    Pickling an instance emits a pickle stream referencing the
+    :func:`_create_payload_marker_file` function and the marker path.
+    Unpickling calls the function and creates the file at
+    ``marker_path``.
+    """
+    def __init__(self, marker_path: str):
+        self.marker_path = marker_path
+
+    def __reduce__(self):
+        return (_create_payload_marker_file, (self.marker_path,))
+
+
 class TestMainWindowLoad(TestMainWindowBase):
     filename = ""
 
@@ -212,7 +283,8 @@ class TestMainWindowLoad(TestMainWindowBase):
                    return_value=return_value) as f:
             yield f
 
-    def test_save_unsafe_warn(self):
+    def test_save_unsafe_no_dialog(self):
+        """Normal save writes unrestricted pickle without asking."""
         w = self.w
         doc = w.current_document()
         doc.setPath(self.filename)
@@ -223,25 +295,135 @@ class TestMainWindowLoad(TestMainWindowBase):
         def contents():
             with open(self.filename, "r", encoding="utf-8") as f:
                 return f.read()
-        with self.patch_messagebox_exec(QMessageBox.Abort) as f:
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Abort) as f:
             w.save_scheme()
-            f.assert_called_with()
-            self.assertEqual(contents(), "")
-        with self.patch_messagebox_exec(QMessageBox.Discard) as f:
-            w.save_scheme()
-            f.assert_called_with()
-            self.assertNotIn("pickle", contents())
-
-        with self.patch_messagebox_exec(QMessageBox.Ignore) as f:
-            w.save_scheme()
-            f.assert_called_with()
+            f.assert_not_called()
             self.assertIn("pickle", contents())
+
+    def test_save_safe_copy_drops_unsafe_data(self):
+        """Safe copy omits unserializable data and warns about the loss."""
+        w = self.w
+        doc = w.current_document()
+
+        # Create two nodes — both with unserializable data
+        node1 = SchemeNode(self.registry.widget("one"), title="NodeAlpha")
+        node1.properties = {"a": object()}
+        doc.addNode(node1)
+
+        node2 = SchemeNode(self.registry.widget("zero"), title="NodeBeta")
+        node2.properties = {"b": object()}
+        doc.addNode(node2)
+
+        with patch.object(QMessageBox, "exec",
+                          return_value=QMessageBox.Ok) as f:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            f.assert_called()
+
+        # Verify the safe copy doesn't contain pickle
+        with open(self.filename, "r", encoding="utf-8") as f:
+            contents = f.read()
+        self.assertNotIn("pickle", contents)
+
+        # Safe copies are not added to the trusted list.
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+
+    def test_save_safe_copy_uses_allowed_property_types(self):
+        """Safe copy keeps properties whose types are in
+        allowed_property_types (restricted pickle, no data loss)."""
+        w = self.w
+        reg = _registry_with_allowed_types()
+        w.set_widget_registry(reg)
+        doc = w.current_document()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": _PicklableProp(42)}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The property was saved, so no data loss warning.
+            mock.assert_not_called()
+
+        # The property was serialized as restricted pickle.
+        with open(self.filename, "r", encoding="utf-8") as f:
+            self.assertIn("pickle", f.read())
+
+        # Reading the file back with the restricted deserializer restores
+        # the value (the type is in allowed_property_types).
+        scheme = Scheme()
+        errors = []
+        with open(self.filename, "rb") as f:
+            readwrite.scheme_load(
+                scheme, f, registry=reg,
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED,
+                error_handler=errors.append,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(scheme.nodes[0].properties["a"], _PicklableProp(42))
+
+    def test_save_safe_copy_drops_disallowed_types(self):
+        """Safe copy drops properties whose types are not in
+        allowed_property_types and warns about the loss."""
+        w = self.w
+        reg = _registry_with_allowed_types()
+        w.set_widget_registry(reg)
+        doc = w.current_document()
+        node = SchemeNode(reg.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The data loss warning was shown.
+            mock.assert_called_once()
+
+        # No pickle data was written.
+        with open(self.filename, "r", encoding="utf-8") as f:
+            self.assertNotIn("pickle", f.read())
+
+        # The node is preserved but its properties were dropped.
+        scheme = Scheme()
+        with open(self.filename, "rb") as f:
+            readwrite.scheme_load(
+                scheme, f, registry=reg,
+                pickle_fallback=readwrite.PickleFallback.RESTRICTED,
+            )
+        self.assertEqual(len(scheme.nodes), 1)
+        self.assertEqual(scheme.nodes[0].properties, {})
+
+    def test_save_safe_copy_unserializable_data(self):
+        """Safe copy keeps nodes whose properties cannot be serialized
+        at all (with empty properties) instead of failing."""
+        w = self.w
+        doc = w.current_document()
+        node = SchemeNode(self.registry.widget("one"), title="NodeAlpha")
+        # A local lambda fails both the literal format and pickle.
+        node.properties = {"f": lambda: 1}
+        doc.addNode(node)
+
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Ok) as mock:
+            self.assertTrue(
+                w.save_safe_copy_to(doc.scheme(), self.filename))
+            # The data loss warning was shown.
+            mock.assert_called_once()
+
+        with open(self.filename, "r", encoding="utf-8") as f:
+            contents = f.read()
+        self.assertNotIn("pickle", contents)
+        # The node is preserved but its properties were dropped.
+        self.assertIn("NodeAlpha", contents)
 
     def test_load_unsafe_ask(self):
         w = self.w
         workflow = Scheme()
         node = SchemeNode(self.registry.widget("one"))
-        node.properties = {"a": object()}
+        node.properties = {"a": Obj()}
         workflow.add_node(node)
         with open(self.filename, "wb") as f:
             workflow.save_to(f, pickle_fallback=True)
@@ -264,7 +446,235 @@ class TestMainWindowLoad(TestMainWindowBase):
             f.assert_called_with()
             workflow = w.current_document().scheme()
             self.assertEqual(len(workflow.nodes), 1)
-            self.assertEqual(workflow.nodes[0].properties["a"].__class__, object)
+            self.assertEqual(workflow.nodes[0].properties["a"].__class__, Obj)
+
+    def test_load_unsafe_state_message(self):
+        """Verify that nodes show specific error messages after restricted load."""
+        w = self.w
+        workflow = Scheme()
+        node = SchemeNode(self.registry.widget("one"))
+        node.properties = {"a": Obj()}
+        workflow.add_node(node)
+
+        with open(self.filename, "wb") as f:
+            workflow.save_to(f, pickle_fallback=True)
+
+        # Load in restricted mode (user says No to unsafe)
+        with self.patch_messagebox_exec(return_value=QMessageBox.No):
+            w.load_scheme(self.filename)
+
+        workflow = w.current_document().scheme()
+        self.assertEqual(len(workflow.nodes), 1)
+        loaded_node = workflow.nodes[0]
+        # Properties should be empty (not restored)
+        self.assertEqual(loaded_node.properties, {})
+        # State message should mention the specific issue
+        msg = loaded_node.state_message("-properties-restore-error-data")
+        self.assertIsNotNone(msg)
+        self.assertIn("settings", msg.contents.lower())
+
+    def write_unsafe_scheme(self, title="unsafe"):
+        """Write a scheme with unsafe pickle data to ``self.filename``."""
+        workflow = Scheme()
+        node = SchemeNode(self.registry.widget("one"), title=title)
+        node.properties = {"a": Obj()}
+        workflow.add_node(node)
+        with open(self.filename, "wb") as f:
+            workflow.save_to(f, pickle_fallback=True)
+
+    def test_load_unsafe_no_does_not_trust(self):
+        """Answering 'No' must not add the file to the trusted list."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with self.patch_messagebox_exec(QMessageBox.No):
+            w.load_scheme(self.filename)
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+
+        # The file is still untrusted, so the dialog appears again.
+        with self.patch_messagebox_exec(QMessageBox.No) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_load_unsafe_abort_does_not_trust(self):
+        """Answering 'Abort' must not add the file to the trusted list."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with self.patch_messagebox_exec(QMessageBox.Abort):
+            w.load_scheme(self.filename)
+        self.assertEqual(w._trusted_workflows.trusted_hashes(), set())
+        # The workflow was not loaded at all.
+        self.assertEqual(len(w.current_document().scheme().nodes), 0)
+        self.assertTrue(w.is_transient())
+
+        # The file is still untrusted, so the dialog appears again.
+        with self.patch_messagebox_exec(QMessageBox.Abort) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_trusted_workflow_yes_persists_hash(self):
+        """Answering 'Yes' trusts the file; a reload skips the dialog."""
+        w = self.w
+        self.write_unsafe_scheme()
+
+        with open(self.filename, "rb") as f:
+            file_hash = w._trusted_workflows.workflow_file_hash(f)
+
+        # First load: the user explicitly approves the unsafe contents.
+        with self.patch_messagebox_exec(QMessageBox.Yes):
+            w.load_scheme(self.filename)
+        self.assertIn(file_hash, w._trusted_workflows.trusted_hashes())
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIsInstance(props.get("a"), Obj)
+
+        # Second load: the hash is trusted, so no dialog is shown and
+        # the data is restored without further confirmation.
+        with self.patch_messagebox_exec(
+            return_value=QMessageBox.Abort
+        ) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIsInstance(props.get("a"), Obj)
+
+    def test_trusted_hash_invalidated_by_modification(self):
+        """Modifying a trusted file revokes the trust."""
+        w = self.w
+        self.write_unsafe_scheme(title="original")
+
+        with self.patch_messagebox_exec(QMessageBox.Yes):
+            w.load_scheme(self.filename)
+        self.assertTrue(w._trusted_workflows.trusted_hashes())
+
+        # Rewrite the file with different contents -> different hash.
+        self.write_unsafe_scheme(title="modified")
+
+        # The file is no longer trusted: the dialog is shown again.
+        with self.patch_messagebox_exec(QMessageBox.No) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_called()
+
+    def test_save_auto_trusts_saved_workflow(self):
+        """Saving a workflow with unsafe contents trusts it for reloading."""
+        w = self.w
+        doc = w.current_document()
+        doc.setPath(self.filename)
+        node = SchemeNode(self.registry.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        w.save_scheme()
+
+        with open(self.filename, "rb") as f:
+            file_hash = w._trusted_workflows.workflow_file_hash(f)
+        self.assertIn(file_hash, w._trusted_workflows.trusted_hashes())
+
+        # Reloading the saved file requires no confirmation.
+        with self.patch_messagebox_exec(
+            return_value=QMessageBox.Abort
+        ) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
+        props = w.current_document().scheme().nodes[0].properties
+        self.assertIn("a", props)
+
+    def test_save_over_invalidates_previous_hash(self):
+        """Re-saving to the same file revokes trust in the old contents."""
+        w = self.w
+        doc = w.current_document()
+        doc.setPath(self.filename)
+        node = SchemeNode(self.registry.widget("one"))
+        node.properties = {"a": object()}
+        doc.addNode(node)
+
+        w.save_scheme()
+        with open(self.filename, "rb") as f:
+            first_hash = w._trusted_workflows.workflow_file_hash(f)
+        self.assertIn(first_hash, w._trusted_workflows.trusted_hashes())
+
+        # Overwrite the same file with different contents.
+        doc.addNode(SchemeNode(self.registry.widget("zero")))
+        w.save_scheme()
+        with open(self.filename, "rb") as f:
+            second_hash = w._trusted_workflows.workflow_file_hash(f)
+
+        # The hash of the overwritten contents is no longer trusted,
+        # only the new one is.
+        self.assertNotIn(first_hash, w._trusted_workflows.trusted_hashes())
+        self.assertIn(second_hash, w._trusted_workflows.trusted_hashes())
+
+        # Reloading the re-saved file requires no confirmation.
+        with self.patch_messagebox_exec(
+                return_value=QMessageBox.Abort) as mock:
+            w.load_scheme(self.filename)
+            mock.assert_not_called()
+
+    def test_load_ows_payload_not_executed(self):
+        """A malicious pickle payload in a .ows file must never execute."""
+        w = self.w
+        marker = os.path.join(tempfile.gettempdir(), "orange-ows-rce-marker")
+        try:
+            workflow = Scheme()
+            node = SchemeNode(self.registry.widget("one"), title="evil")
+            node.properties = {"a": Payload(marker)}
+            workflow.add_node(node)
+            with open(self.filename, "wb") as f:
+                workflow.save_to(f, pickle_fallback=True)
+
+            # Abort: nothing is loaded, nothing executes.
+            with self.patch_messagebox_exec(QMessageBox.Abort):
+                w.load_scheme(self.filename)
+            self.assertFalse(os.path.exists(marker))
+
+            # No: the structure is loaded but the unsafe settings are
+            # discarded -- without executing the payload.
+            with self.patch_messagebox_exec(QMessageBox.No):
+                w.load_scheme(self.filename)
+            self.assertFalse(
+                os.path.exists(marker),
+                msg="malicious .ows payload was executed during load",
+            )
+            nodes = w.current_document().scheme().nodes
+            self.assertEqual(len(nodes), 1)
+            self.assertEqual(nodes[0].properties, {})
+        finally:
+            if os.path.exists(marker):
+                os.remove(marker)
+
+    def test_load_swp_payload_not_executed(self):
+        """A malicious SWP payload must never execute during load."""
+        w = self.w
+        marker = os.path.join(tempfile.gettempdir(), "orange-swp-rce-marker")
+        es = ExitStack()
+        with (es, temp_named_file("", delete=False) as tf):
+            @es.callback
+            def cleanup():
+                if os.path.exists(marker):
+                    os.remove(marker)
+                if os.path.exists(tf):
+                    os.remove(tf)
+
+            with open(tf, "wb") as f:
+                pickle.dump(({}, [Payload(marker)]), f)
+
+            # Sanity check: the payload is live -- unrestricted
+            # unpickling executes it and creates the marker file.
+            with open(tf, "rb") as f:
+                pickle.loads(f.read())
+            self.assertTrue(os.path.exists(marker))
+            os.remove(marker)
+
+            with self.patch_messagebox_exec(QMessageBox.Ok):
+                w.load_swp_from(tf)
+
+            # The restricted unpickler must have blocked the payload...
+            self.assertFalse(
+                os.path.exists(marker),
+                msg="malicious SWP payload was executed during load",
+            )
+            # ...and the corrupted swp file should have been deleted.
+            self.assertFalse(os.path.exists(tf))
 
     def test_save_swp(self):
         w = self.w
@@ -298,7 +708,7 @@ class TestMainWindowLoad(TestMainWindowBase):
         desc = self.registry.widgets()[0]
         w.current_document().createNewNode(desc)
 
-        from orangecanvas.utils.pickle import canvas_scratch_name_memo as memo
+        from orangecanvas.application.utils.pickle import canvas_scratch_name_memo as memo
         memo.clear()
 
         with patch.object(w2, "load_swp_from") as f:
@@ -371,6 +781,48 @@ class TestMainWindowLoad(TestMainWindowBase):
         w.current_document().removeAnnotation(a)
         test(lambda:
              self.assertFalse(w2.scheme_widget.scheme().annotations))
+
+    def test_load_swp_restricted_unpickler(self):
+        """Verify that SWP loading uses restricted unpickling by default."""
+        from orangecanvas.utils.pickle import UnsafeUnpicklingError
+        from orangecanvas.application.utils.pickle import (
+            RestrictedApplicationUnpickler
+        )
+
+        # RestrictedApplicationUnpickler should block os.system
+        data = pickle.dumps(os.system)
+        with self.assertRaises(UnsafeUnpicklingError):
+            RestrictedApplicationUnpickler(io.BytesIO(data), Mock()).load()
+
+        # But it should allow basic builtins
+        result = RestrictedApplicationUnpickler(
+            io.BytesIO(pickle.dumps([1, "hello", {"key": True}])), Mock()
+        ).load()
+        self.assertEqual(result, [1, "hello", {"key": True}])
+
+    def test_load_swp_blocked_by_default(self):
+        """Verify that SWP files with unsafe types are blocked by default."""
+        w = self.w
+        es = ExitStack()
+        with (es, temp_named_file("", delete=False) as tf):
+            # The load_swp should itself delete tf. But if anything goes wrong.
+            @es.callback
+            def cleanup():
+                if os.path.exists(tf):
+                    os.remove(tf)
+
+            with open(tf, "wb") as f:
+                # Use standard pickle to create the malicious SWP file
+                pickle.dump(({"os.system": os.system}, []), f)
+
+            # Loading should fail with an error message box
+            with self.patch_messagebox_exec(QMessageBox.Ok) as mock:
+                w.load_swp_from(tf)
+                # The malicious data was not loaded
+                properties = w.scheme_widget.uncleanProperties()
+                self.assertFalse(any("os.system" in str(node) for node in properties))
+                mock.assert_called_once()
+                self.assertFalse(os.path.exists(tf))
 
     def test_open_ows_req(self):
         w = self.w

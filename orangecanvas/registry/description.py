@@ -288,7 +288,7 @@ class WidgetDescription(object):
     Parameters
     ----------
     name : str
-        A human readable name of the widget.
+        A human-readable name of the widget.
     id : str
         A unique identifier of the widget (in most situations this should
         be the full module name).
@@ -337,6 +337,21 @@ class WidgetDescription(object):
         A list of ids this widget replaces (optional).
     short_name: str, optional
         Short name for display where text would otherwise elide.
+    allowed_property_types: Sequence[str]
+        A set of widget property types allowed for default serialization
+        with pickle format in the form of ``'{__module__}:{__qualname__}'``.
+        See :class:`..scheme.readwrite.RestrictedUnpickler`.
+
+        .. warning::
+            This is a security-critical setting. Types listed here can be
+            instantiated during unpickling of workflow files, and their
+            ``__init__``/``__setstate__`` methods (or descriptors) may run
+            arbitrary code. Only list types that are safe to construct from
+            untrusted workflow files; never list functions, modules or
+            types with side effects (e.g. anything from ``os``,
+            ``subprocess``, or ``builtins`` such as ``eval``). A compromised
+            or careless widget description can otherwise turn the restricted
+            (safe) deserialization path into arbitrary code execution.
     """
     name = ""  # type: str
     id = ""    # type: str
@@ -353,6 +368,8 @@ class WidgetDescription(object):
     replaces = []  # type: Sequence[str]
     keywords = []  # type: Sequence[str]
 
+    allowed_property_types: Sequence[str] = []
+
     def __init__(self, name, id, category=None, version=None,
                  description=None, long_description=None,
                  qualified_name=None, package=None, project_name=None,
@@ -363,6 +380,7 @@ class WidgetDescription(object):
                  priority=sys.maxsize,
                  icon=None, background=None,
                  replaces=None, short_name=None,
+                 allowed_property_types=()
                  ):
         if inputs is None:
             inputs = []
@@ -416,6 +434,7 @@ class WidgetDescription(object):
         self.icon = icon
         self.background = background
         self.replaces = list(replaces)
+        self.allowed_property_types = list(allowed_property_types)
 
     def __str__(self):
         return ("WidgetDescription(name=%(name)r, id=%(id)r), "
