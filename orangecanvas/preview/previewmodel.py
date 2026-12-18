@@ -1,6 +1,10 @@
 """
 Preview item model.
 """
+from orangecanvas.localization.si import plsi, plsi_sz, z_besedo
+from orangecanvas.localization import Translator  # pylint: disable=wrong-import-order
+_tr = Translator("orangecanvas", "biolab.si", "Orange")
+del Translator
 import os
 import logging
 
@@ -10,7 +14,7 @@ from AnyQt.QtGui import (
 from AnyQt.QtCore import Qt, QTimer
 from AnyQt.QtCore import pyqtSlot as Slot
 
-from ..gui.svgiconengine import SvgIconEngine
+#from ..gui.svgiconengine import SvgIconEngine
 from . import scanner
 
 
@@ -78,8 +82,7 @@ class PreviewModel(QStandardItemModel):
             try:
                 scanner.scan_update(item)
             except Exception:
-                log.error("An unexpected error occurred while "
-                          "scanning '%s'.", item.text(), exc_info=True)
+                log.error(("An unexpected error occurred while " + "scanning '%s'."), item.text(), exc_info=True)
                 item.setEnabled(False)
 
 
@@ -93,12 +96,12 @@ class PreviewItem(QStandardItem):
         self.__name = ""
 
         if name is None:
-            name = "Untitled"
+            name = _tr.m[456, "Untitled"]
 
         self.setName(name)
 
         if description is None:
-            description = "No description."
+            description = _tr.m[457, "No description."]
         self.setDescription(description)
 
         if thumbnail is None:
@@ -169,8 +172,26 @@ class PreviewItem(QStandardItem):
 
         """
         self.setData(thumbnail, ThumbnailSVGRole)
-        engine = SvgIconEngine(thumbnail.encode("utf-8"))
-        self.setIcon(QIcon(engine))
+        import tempfile
+        from AnyQt.QtGui import QPixmap
+        with tempfile.SpooledTemporaryFile( #SSLS:YXJ, svg content less than 10MB not write to physical disk
+                prefix="thumbnail", suffix=".svg", max_size=10*1024*1024
+                ) as f:
+
+            f.write(thumbnail.encode("utf-8"))
+            f.flush()
+            f.seek(0)
+            svg = f.read()
+            pixmap = QPixmap()
+            import traceback
+            try:
+                pixmap.loadFromData(svg,'SVG')
+            except Exception:
+                msg = traceback.format_exc()
+                log.warning("Error while importing %r.", msg,
+                            exc_info=True)
+            icon = QIcon(pixmap)
+        self.setIcon(icon)
 
     def path(self):
         """Return the path item data.
