@@ -74,7 +74,7 @@ class TestLazyValue(unittest.TestCase):
         self.assertEqual(lazy.b, 2)
 
 
-class TestingSignalManager(SignalManager):
+class DummySignalManager(SignalManager):
     def is_blocking(self, node):
         return bool(node.property("-blocking"))
 
@@ -97,7 +97,7 @@ class TestSignalManager(QCoreAppTestCase):
         add = scheme.new_node(reg.widget("add"))
         scheme.new_link(zero, "value", add, "left")
         scheme.new_link(one, "value", add, "right")
-        sm = TestingSignalManager()
+        sm = DummySignalManager()
         sm.set_workflow(scheme)
         sm.start()
         self.reg = reg
@@ -106,7 +106,7 @@ class TestSignalManager(QCoreAppTestCase):
 
     def test(self):
         workflow = self.scheme
-        sm = TestingSignalManager()
+        sm = DummySignalManager()
         sm.set_workflow(workflow)
         sm.set_workflow(workflow)
         sm.set_workflow(None)

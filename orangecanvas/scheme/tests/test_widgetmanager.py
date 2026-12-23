@@ -15,7 +15,7 @@ from orangecanvas.registry import tests as registry_tests
 from orangecanvas.scheme.tests import EventSpy
 
 
-class TestingWidgetManager(WidgetManager):
+class DummyWidgetManager(WidgetManager):
     def create_widget_for_node(self, node):
         return QWidget()
 
@@ -59,8 +59,8 @@ class TestWidgetManager(unittest.TestCase):
         super().tearDown()
 
     def test_create_immediate(self):
-        wm = TestingWidgetManager()
-        wm.set_creation_policy(TestingWidgetManager.Immediate)
+        wm = DummyWidgetManager()
+        wm.set_creation_policy(DummyWidgetManager.Immediate)
         spy = QSignalSpy(wm.widget_for_node_added)
         wm.set_workflow(self.scheme)
         nodes = self.scheme.nodes
@@ -74,8 +74,8 @@ class TestWidgetManager(unittest.TestCase):
     def test_create_normal(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
-        wm.set_creation_policy(TestingWidgetManager.Normal)
+        wm = DummyWidgetManager()
+        wm.set_creation_policy(DummyWidgetManager.Normal)
         spy = QSignalSpy(wm.widget_for_node_added)
         wm.set_workflow(workflow)
         self.assertEqual(len(spy), 0)
@@ -99,7 +99,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_create_on_demand(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_creation_policy(WidgetManager.OnDemand)
         spy = QSignalSpy(wm.widget_for_node_added)
         wm.set_workflow(workflow)
@@ -117,7 +117,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_mappings(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_workflow(workflow)
         w = wm.widget_for_node(nodes[0])
         n = wm.node_for_widget(w)
@@ -126,7 +126,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_save_geometry(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_workflow(workflow)
         n = nodes[0]
         w = wm.widget_for_node(n)
@@ -147,7 +147,7 @@ class TestWidgetManager(unittest.TestCase):
 
     def test_set_model(self):
         workflow = self.scheme
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_workflow(workflow)
         wm.set_workflow(workflow)
         wm.set_creation_policy(WidgetManager.Immediate)
@@ -168,7 +168,7 @@ class TestWidgetManager(unittest.TestCase):
                 self._evt.append(event.type())
                 return super().event(event)
 
-        class WidgetManager(TestingWidgetManager):
+        class WidgetManager(DummyWidgetManager):
             def create_widget_for_node(self, node):
                 w = Widget()
                 w._evt = []
@@ -213,7 +213,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_activation_on_delayed_creation_policy(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_creation_policy(WidgetManager.Normal)
         wm.set_workflow(workflow)
         n1, n2 = nodes[0], nodes[1]
@@ -237,7 +237,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_garbage_collect_widgets(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_creation_policy(WidgetManager.Immediate)
         wm.set_workflow(workflow)
         w1 = wm.widget_for_node(nodes[0])
@@ -260,7 +260,7 @@ class TestWidgetManager(unittest.TestCase):
 
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_creation_policy(WidgetManager.Immediate)
         wm.set_workflow(workflow)
         w = wm.widget_for_node(nodes[0])
@@ -299,7 +299,7 @@ class TestWidgetManager(unittest.TestCase):
     def test_window_list_actions(self):
         workflow = self.scheme
         nodes = workflow.nodes
-        wm = TestingWidgetManager()
+        wm = DummyWidgetManager()
         wm.set_creation_policy(WidgetManager.Immediate)
         windowlist = WindowListManager.instance()
         wm.set_workflow(workflow)
