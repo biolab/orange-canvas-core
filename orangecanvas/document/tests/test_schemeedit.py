@@ -26,7 +26,7 @@ from ...registry.tests import small_testing_registry
 from ...gui.test import QAppTestCase, mouseMove, dragDrop, dragEnterLeave, \
     contextMenu
 from ...utils import findf
-from ...scheme.tests.test_widgetmanager import TestingWidgetManager
+from ...scheme.tests.test_widgetmanager import DummyWidgetManager
 
 
 def action_by_name(actions, name):
@@ -517,7 +517,7 @@ class TestSchemeEdit(QAppTestCase):
             Scheme.WindowGroup("G1", False, [(workflow.nodes[0], b'\xff\x00')]),
             Scheme.WindowGroup("G2", True, [(workflow.nodes[0], b'\xff\x00')]),
         ])
-        manager = TestingWidgetManager()
+        manager = DummyWidgetManager()
         workflow.widget_manager = manager
         with mock.patch.object(manager, "activate_window_group") as m:
             w.setScheme(workflow)
@@ -673,8 +673,8 @@ class TestSchemeEdit(QAppTestCase):
         w = self.w
         viewport = w.view().viewport()
         workflow = Scheme()
-        wm = workflow.widget_manager = TestingWidgetManager()
-        wm.set_creation_policy(TestingWidgetManager.Immediate)
+        wm = workflow.widget_manager = DummyWidgetManager()
+        wm.set_creation_policy(DummyWidgetManager.Immediate)
         wm.set_workflow(workflow)
         w.setScheme(workflow)
         handler = NodeFromMimeData()
