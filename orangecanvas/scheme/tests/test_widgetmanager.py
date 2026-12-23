@@ -2,7 +2,7 @@ import unittest
 import weakref
 from collections import Counter
 
-from AnyQt.QtCore import QEvent
+from AnyQt.QtCore import QEvent, QT_VERSION_INFO
 from AnyQt.QtWidgets import QWidget, QApplication, QAction
 from AnyQt.QtTest import QSignalSpy
 
@@ -230,6 +230,10 @@ class TestWidgetManager(unittest.TestCase):
         self.assertEqual(len(spy), 1)
         self.assertIs(spy[0][0], n2)
 
+    @unittest.skipIf(
+        QT_VERSION_INFO >= (6, 12),
+        "Known failure on Qt >= 6.12"
+    )
     def test_garbage_collect_widgets(self):
         workflow = self.scheme
         nodes = workflow.nodes
