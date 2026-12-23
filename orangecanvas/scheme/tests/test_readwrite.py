@@ -65,8 +65,8 @@ class TestReadWrite(test.QAppTestCase):
             self.assertEqual(n1.title, n2.title)
 
         for link1, link2 in zip(scheme.links, scheme_1.links):
-            self.assertEqual(link1.source_type(), link2.source_type())
-            self.assertEqual(link1.sink_type(), link2.sink_type())
+            self.assertEqual(link1.source_types(), link2.source_types())
+            self.assertEqual(link1.sink_types(), link2.sink_types())
 
             self.assertEqual(link1.source_channel.name,
                              link2.source_channel.name)
